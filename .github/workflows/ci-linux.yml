@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
         feature: [local-tdlib, download-tdlib, pkg-config, docs, "local-tdlib,static", "download-tdlib,static"]
 
     runs-on: ${{ matrix.os }}
