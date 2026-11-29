@@ -101,7 +101,6 @@ jobs:
                   CCACHE_DIR: ${{ github.workspace }}/.ccache
                   CCACHE_MAXSIZE: 512M
               run: |
-                  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
                   brew install gperf openssl zlib
                   git clone https://github.com/tdlib/td.git
                   cd td
