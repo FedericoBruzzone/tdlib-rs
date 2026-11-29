@@ -59,8 +59,8 @@ fn download_tdlib() {
     );
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
-    let tdlib_dir = format!("{}/tdlib", &out_dir);
-    let zip_path = format!("{}.zip", &tdlib_dir);
+    let tdlib_dir = format!("{}/tdlib", out_dir);
+    let zip_path = format!("{}.zip", tdlib_dir);
 
     // Download a prebuilt tdlib archive using a blocking HTTP client.
     let response = ureq::get(&url).call();
@@ -73,7 +73,7 @@ fn download_tdlib() {
                 "Your OS or architecture may be unsupported.",
                 "Please try using the `pkg-config` or `local-tdlib` features.",
                 err,
-                &url
+                url
             )
         }
     };
@@ -440,7 +440,7 @@ pub fn build_download_tdlib(dest_path: Option<String>) {
         download_tdlib();
         if let Some(dest_path) = &dest_path {
             let out_dir = std::env::var("OUT_DIR").unwrap();
-            let tdlib_dir = format!("{}/tdlib", &out_dir);
+            let tdlib_dir = format!("{}/tdlib", out_dir);
             copy_dir_all(
                 std::path::Path::new(&tdlib_dir),
                 std::path::Path::new(&dest_path),

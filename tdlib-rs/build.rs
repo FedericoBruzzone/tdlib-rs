@@ -206,8 +206,8 @@ fn download_tdlib() {
     );
 
     let out_dir = env::var("OUT_DIR").unwrap();
-    let tdlib_dir = format!("{}/tdlib", &out_dir);
-    let zip_path = format!("{}.zip", &tdlib_dir);
+    let tdlib_dir = format!("{}/tdlib", out_dir);
+    let zip_path = format!("{}.zip", tdlib_dir);
 
     // Download a prebuilt tdlib archive using a blocking HTTP client.
     let response = ureq::get(&url).call();
@@ -220,7 +220,7 @@ fn download_tdlib() {
                 "Your OS or architecture may be unsupported.",
                 "Please try using the `pkg-config` or `local-tdlib` features.",
                 err,
-                &url
+                url
             )
         }
     };
