@@ -37,7 +37,6 @@ impl Iterator for TlIterator {
     type Item = Result<Definition, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
         let definition = loop {
             if self.index >= self.contents.len() {
                 return None;
@@ -104,18 +103,17 @@ impl Iterator for TlIterator {
             .lines()
             .all(|line| line.trim().is_empty() || line.trim_start().starts_with("//"))
         {
-            continue;
+            return self.next();
         }
 
         // Yield the fixed definition
-        return Some(match definition.parse::<Definition>() {
+        Some(match definition.parse::<Definition>() {
             Ok(mut d) => {
                 d.category = self.category;
                 Ok(d)
             }
             x => x,
-        });
-        }
+        })
     }
 }
 
