@@ -34,9 +34,11 @@ jobs:
         uses: actions/checkout@v6
       - name: Download TDLib
         if:  contains(matrix.feature, 'local-tdlib') || contains(matrix.feature, 'pkg-config')
+        # unzip is not available on the current Windows runner images;
+        # the System32 tar (bsdtar) extracts zip archives.
         run: |
           gh release download --pattern ${{ runner.arch == 'ARM64' && 'tdlib-*-windows-aarch64.zip' || 'tdlib-*-windows-x86_64.zip' }}
-          unzip -q *.zip -d .
+          /c/Windows/System32/tar.exe -xf *.zip -C .
         shell: bash
       - name: Install pkg-config
         if: matrix.feature == 'pkg-config'
@@ -46,9 +48,12 @@ jobs:
           curl -kLSsO http://ftp.gnome.org/pub/gnome/binaries/win32/dependencies/pkg-config_0.26-1_win32.zip
           curl -kLSsO http://ftp.gnome.org/pub/gnome/binaries/win32/glib/2.28/glib_2.28.8-1_win32.zip
           curl -kLSsO http://ftp.gnome.org/pub/gnome/binaries/win32/dependencies/gettext-runtime_0.18.1.1-2_win32.zip
-          unzip -q pkg-config_0.26-1_win32.zip -d pkg-config_0.26-1_win32
-          unzip -q glib_2.28.8-1_win32.zip -d glib_2.28.8-1_win32
-          unzip -q gettext-runtime_0.18.1.1-2_win32.zip -d gettext-runtime_0.18.1.1-2_win32
+          mkdir -p pkg-config_0.26-1_win32
+          /c/Windows/System32/tar.exe -xf pkg-config_0.26-1_win32.zip -C pkg-config_0.26-1_win32
+          mkdir -p glib_2.28.8-1_win32
+          /c/Windows/System32/tar.exe -xf glib_2.28.8-1_win32.zip -C glib_2.28.8-1_win32
+          mkdir -p gettext-runtime_0.18.1.1-2_win32
+          /c/Windows/System32/tar.exe -xf gettext-runtime_0.18.1.1-2_win32.zip -C gettext-runtime_0.18.1.1-2_win32
           cp ./gettext-runtime_0.18.1.1-2_win32/bin/intl.dll ./pkg-config_0.26-1_win32/bin/
           cp ./glib_2.28.8-1_win32/bin/* ./pkg-config_0.26-1_win32/bin/
         shell: bash
