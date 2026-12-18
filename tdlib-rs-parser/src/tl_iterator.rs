@@ -132,6 +132,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_trailing_separator() {
+        let mut it = TlIterator::new("first = t;\n---functions---\n".into());
+        assert_eq!(it.next().unwrap().unwrap().name, "first");
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn parse_separator_followed_by_comment_only() {
+        let mut it = TlIterator::new("---functions---\n// nothing here\n".into());
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn parse_separator_switches_category() {
+        let mut it = TlIterator::new("---functions---\nfirst = t;".into());
+        let definition = it.next().unwrap().unwrap();
+        assert_eq!(definition.name, "first");
+        assert_eq!(definition.category, crate::tl::Category::Functions);
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
     fn parse_file() {
         let mut it = TlIterator::new(
             "
