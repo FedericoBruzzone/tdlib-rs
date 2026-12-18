@@ -98,14 +98,24 @@ impl Iterator for TlIterator {
             definition
         };
 
+        // A separator with nothing but comments after it carries no
+        // definition; the category is already updated, so move on.
+        if definition
+            .lines()
+            .all(|line| line.trim().is_empty() || line.trim_start().starts_with("//"))
+        {
+            continue;
+        }
+
         // Yield the fixed definition
-        Some(match definition.parse::<Definition>() {
+        return Some(match definition.parse::<Definition>() {
             Ok(mut d) => {
                 d.category = self.category;
                 Ok(d)
             }
             x => x,
-        })
+        });
+        }
     }
 }
 
