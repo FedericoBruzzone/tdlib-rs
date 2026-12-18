@@ -37,6 +37,7 @@ impl Iterator for TlIterator {
     type Item = Result<Definition, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        loop {
         let definition = loop {
             if self.index >= self.contents.len() {
                 return None;
