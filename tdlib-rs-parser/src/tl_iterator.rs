@@ -97,6 +97,15 @@ impl Iterator for TlIterator {
             definition
         };
 
+        // A separator with nothing but comments after it carries no
+        // definition; the category is already updated, so move on.
+        if definition
+            .lines()
+            .all(|line| line.trim().is_empty() || line.trim_start().starts_with("//"))
+        {
+            return self.next();
+        }
+
         // Yield the fixed definition
         Some(match definition.parse::<Definition>() {
             Ok(mut d) => {
@@ -117,6 +126,28 @@ mod tests {
     fn parse_bad_separator() {
         let mut it = TlIterator::new("---foo---".into());
         assert_eq!(it.next(), Some(Err(ParseError::UnknownSeparator)));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn parse_trailing_separator() {
+        let mut it = TlIterator::new("first = t;\n---functions---\n".into());
+        assert_eq!(it.next().unwrap().unwrap().name, "first");
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn parse_separator_followed_by_comment_only() {
+        let mut it = TlIterator::new("---functions---\n// nothing here\n".into());
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn parse_separator_switches_category() {
+        let mut it = TlIterator::new("---functions---\nfirst = t;".into());
+        let definition = it.next().unwrap().unwrap();
+        assert_eq!(definition.name, "first");
+        assert_eq!(definition.category, crate::tl::Category::Functions);
         assert_eq!(it.next(), None);
     }
 
