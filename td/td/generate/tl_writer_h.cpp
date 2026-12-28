@@ -202,15 +202,18 @@ bool TD_TL_writer_h::need_arg_mask(const tl::tl_combinator *t, const tl::arg &a)
            ((type_name == "messages.editExportedChatInvite" || type_name == "chatlists.editExportedInvite") &&
             a.name == "title") ||
            (type_name == "account.passwordInputSettings" && a.name == "email") ||
-           (type_name == "channels.searchPosts" && a.name == "query") ||
+           (type_name == "bots.setBotSettings" && (a.name == "inline_placeholder" || a.name == "callback_mode")) ||
            (type_name == "user" && (a.name == "phone" || a.name == "bot_inline_placeholder")) ||
            type_name == "account.updateProfile" || type_name == "bots.setBotInfo" ||
-           type_name == "stickers.changeSticker";
+           type_name == "stickers.changeSticker" || type_name == "messages.editMessageWidgetData" ||
+           type_name == "messages.editInlineBotMessageWidgetData";
   }
   if (is_built_in_complex_type(name)) {
     // flags for non-empty vectors are set automatically; masks are needed only to send or check empty vectors
     const std::string &type_name = t->name;
-    return type_name == "stories.editStory" && (a.name == "media_areas" || a.name == "privacy_rules");
+    return (type_name == "stories.editStory" && (a.name == "media_areas" || a.name == "privacy_rules")) ||
+           (type_name == "feed.setForYouSettings" && a.name == "do_not_translate_langs") ||
+           (type_name == "feedSourcesSettings" && a.name == "filter_ids");
   }
   if (!is_built_in_simple_type(name)) {
     return false;

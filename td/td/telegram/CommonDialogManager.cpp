@@ -9,6 +9,7 @@
 #include "td/telegram/ChatManager.h"
 #include "td/telegram/DialogManager.h"
 #include "td/telegram/Global.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/Td.h"
 #include "td/telegram/telegram_api.h"
 #include "td/telegram/UserManager.h"
@@ -106,12 +107,10 @@ std::pair<int32, vector<DialogId>> CommonDialogManager::get_common_dialogs(UserI
     promise.set_error(400, "Can't get common chats with self");
     return {};
   }
-  if (limit <= 0) {
-    promise.set_error(400, "Parameter limit must be positive");
+  auto limit_status = check_limit(limit, false, MAX_GET_DIALOGS, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
-  }
-  if (limit > MAX_GET_DIALOGS) {
-    limit = MAX_GET_DIALOGS;
   }
 
   int64 offset_chat_id = 0;
@@ -183,7 +182,7 @@ void CommonDialogManager::on_get_common_dialogs(UserId user_id, int64 offset_cha
   td_->user_manager_->on_update_user_common_chat_count(user_id, total_count);
 
   auto &common_dialogs = found_common_dialogs_[user_id];
-  if (common_dialogs.is_outdated && offset_chat_id == 0 &&
+  if ((common_dialogs.is_outdated || common_dialogs.receive_time < Time::now() - 3600) && offset_chat_id == 0 &&
       common_dialogs.dialog_ids.size() < static_cast<size_t>(MAX_GET_DIALOGS)) {
     // drop outdated cache if possible
     common_dialogs = CommonDialogs();

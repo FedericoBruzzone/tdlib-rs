@@ -7,11 +7,9 @@
 #pragma once
 
 #include "td/telegram/Global.h"
-#include "td/telegram/Version.h"
 
 #include "td/utils/buffer.h"
 #include "td/utils/common.h"
-#include "td/utils/format.h"
 #include "td/utils/logging.h"
 #include "td/utils/Slice.h"
 #include "td/utils/Status.h"
@@ -108,6 +106,11 @@ class LogEvent {
     UpdateReactionNotificationSettingsOnServer = 0x129,
     ReadAllPollVotesOnServer = 0x12a,
     DeleteEphemeralMessageOnServer = 0x12b,
+    ReadNewsfeedOnServer = 0x12c,
+    DeleteDialogMessagesFromDatabase = 0x12d,
+    ReadAllTopicMentionsOnServer = 0x12e,
+    ReadAllTopicReactionsOnServer = 0x12f,
+    UnpinAllTopicMessagesOnServer = 0x130,
     GetChannelDifference = 0x140,
     AddMessagePushNotification = 0x200,
     EditMessagePushNotification = 0x201,
@@ -139,41 +142,28 @@ class LogEvent {
     log_event_id_ = log_event_id;
   }
 
-  virtual StringBuilder &print(StringBuilder &sb) const {
-    return sb << "[Logevent " << tag("id", log_event_id()) << "]";
-  }
-
  private:
   Id log_event_id_{};
 };
 
-inline StringBuilder &operator<<(StringBuilder &sb, const LogEvent &log_event) {
-  return log_event.print(sb);
-}
+// the flag is set in the version of data with checksum, which is stored after the data
+constexpr int32 LOG_EVENT_CHECKSUM_FLAG = 1 << 30;
 
 class LogEventParser final : public WithVersion<WithContext<TlParser, Global *>> {
+  LogEventParser(Slice data, bool has_checksum);
+
  public:
-  explicit LogEventParser(Slice data) : WithVersion<WithContext<TlParser, Global *>>(data) {
-    set_version(fetch_int());
-    LOG_CHECK(version() < static_cast<int32>(Version::Next)) << "Wrong version " << version();
-    set_context(G());
-  }
+  explicit LogEventParser(Slice data);
 };
 
 class LogEventStorerCalcLength final : public WithContext<TlStorerCalcLength, Global *> {
  public:
-  LogEventStorerCalcLength() : WithContext<TlStorerCalcLength, Global *>() {
-    store_int(static_cast<int32>(Version::Next) - 1);
-    set_context(G());
-  }
+  LogEventStorerCalcLength();
 };
 
 class LogEventStorerUnsafe final : public WithContext<TlStorerUnsafe, Global *> {
  public:
-  explicit LogEventStorerUnsafe(unsigned char *buf) : WithContext<TlStorerUnsafe, Global *>(buf) {
-    store_int(static_cast<int32>(Version::Next) - 1);
-    set_context(G());
-  }
+  explicit LogEventStorerUnsafe(unsigned char *buf);
 };
 
 template <class T>
@@ -219,20 +209,26 @@ Status log_event_parse(T &data, Slice slice) {
   return parser.get_status();
 }
 
-inline int32 log_event_get_version(Slice slice) {
-  LogEventParser parser(slice);
-  return parser.version();
-}
+int32 log_event_get_version(Slice slice);
+
+void add_log_event_checksum(MutableSlice data);
+
+bool has_log_event_checksum(Slice data);
+
+bool is_log_event_checksum_valid(Slice data);
 
 template <class T>
-BufferSlice log_event_store_impl(const T &data, const char *file, int line) {
+BufferSlice log_event_store_impl(const T &data, bool need_checksum, const char *file, int line) {
   LogEventStorerCalcLength storer_calc_length;
   store(data, storer_calc_length);
 
-  BufferSlice value_buffer{storer_calc_length.get_length()};
+  BufferSlice value_buffer{storer_calc_length.get_length() + (need_checksum ? sizeof(uint32) : 0)};
   auto ptr = value_buffer.as_mutable_slice().ubegin();
   LogEventStorerUnsafe storer_unsafe(ptr);
   store(data, storer_unsafe);
+  if (need_checksum) {
+    add_log_event_checksum(value_buffer.as_mutable_slice());
+  }
 
 #ifdef TD_DEBUG
   T check_result;
@@ -244,7 +240,7 @@ BufferSlice log_event_store_impl(const T &data, const char *file, int line) {
   return value_buffer;
 }
 
-#define log_event_store(data) log_event_store_impl((data), __FILE__, __LINE__)
+#define log_event_store(data, need_checksum) log_event_store_impl((data), (need_checksum), __FILE__, __LINE__)
 
 template <class T>
 log_event::LogEventStorerImpl<T> get_log_event_storer(const T &event) {

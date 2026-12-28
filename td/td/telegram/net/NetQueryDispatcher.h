@@ -14,6 +14,7 @@
 #include "td/utils/common.h"
 #include "td/utils/Promise.h"
 #include "td/utils/ScopeGuard.h"
+#include "td/utils/Slice.h"
 #include "td/utils/Status.h"
 
 #include <array>
@@ -59,8 +60,15 @@ class NetQueryDispatcher {
 
   void set_verification_token(int64 verification_id, string &&token, Promise<Unit> &&promise);
 
+  void release_held_queries(Slice error_message);
+
+  void set_is_bot(bool is_bot) {
+    is_bot_.store(is_bot, std::memory_order_relaxed);
+  }
+
  private:
   std::atomic<bool> stop_flag_{false};
+  std::atomic<bool> is_bot_{false};
   bool need_destroy_auth_key_{false};
   ActorOwn<NetQueryDelayer> delayer_;
   ActorOwn<NetQueryVerifier> verifier_;

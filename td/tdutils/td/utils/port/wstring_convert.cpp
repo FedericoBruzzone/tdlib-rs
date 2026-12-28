@@ -18,7 +18,7 @@ char disable_linker_warning_about_empty_file_wstring_convert_cpp TD_UNUSED;
 
 namespace td {
 
-Result<std::wstring> to_wstring(CSlice slice) {
+Result<std::wstring> to_wstring(Slice slice) {
   if (!check_utf8(slice)) {
     return Status::Error(PSLICE() << "String was expected to be encoded in UTF-8: " << base64_encode(slice));
   }
@@ -59,7 +59,7 @@ Result<string> from_wstring(const wchar_t *begin, size_t size) {
   for (size_t i = 0; i < size; i++) {
     uint32 cur = begin[i];
     if ((cur & 0xF800) == 0xD800) {
-      if (i < size) {
+      if (i + 1 < size) {
         uint32 next = begin[++i];
         if ((next & 0xFC00) == 0xDC00 && (cur & 0x400) == 0) {
           result_len += 4;

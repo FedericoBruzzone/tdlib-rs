@@ -42,6 +42,7 @@
 #include "td/utils/misc.h"
 #include "td/utils/SliceBuilder.h"
 #include "td/utils/Status.h"
+#include "td/utils/utf8.h"
 
 #include <algorithm>
 
@@ -195,7 +196,8 @@ Result<telegram_api::object_ptr<telegram_api::InputPeer>> get_boost_input_peer(T
   if (!td->dialog_manager_->have_dialog_force(dialog_id, "get_boost_input_peer")) {
     return Status::Error(400, "Chat to boost not found");
   }
-  if (dialog_id.get_type() != DialogType::Channel) {
+  if (dialog_id.get_type() != DialogType::Channel ||
+      td->chat_manager_->is_monoforum_channel(dialog_id.get_channel_id())) {
     return Status::Error(400, "Can't boost the chat");
   }
   if (!td->chat_manager_->get_channel_status(dialog_id.get_channel_id()).is_administrator()) {
@@ -453,6 +455,7 @@ class GetPremiumGiveawayOptionsQuery final : public Td::ResultHandler {
   }
 
   void send(DialogId boosted_dialog_id) {
+    boosted_dialog_id_ = boosted_dialog_id;
     auto r_boost_input_peer = get_boost_input_peer(td_, boosted_dialog_id);
     if (r_boost_input_peer.is_error()) {
       return on_error(r_boost_input_peer.move_as_error());
@@ -1154,7 +1157,7 @@ static string get_premium_source(const td_api::object_ptr<td_api::PremiumSource>
     }
     case td_api::premiumSourceLink::ID: {
       auto &referrer = static_cast<const td_api::premiumSourceLink *>(source.get())->referrer_;
-      if (referrer.empty()) {
+      if (referrer.empty() || !check_utf8(referrer)) {
         return "deeplink";
       }
       return PSTRING() << "deeplink_" << referrer;

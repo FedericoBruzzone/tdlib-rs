@@ -818,9 +818,9 @@ class ReloadSpecialStickerSetQuery final : public Td::ResultHandler {
     } else {
       CHECK(set_ptr->get_id() == telegram_api::messages_stickerSetNotModified::ID);
       // we received telegram_api::messages_stickerSetNotModified, and must pass sticker_set_id_ to handle it
-      // sticker_set_id_ can't be changed by this call
-      td_->stickers_manager_->on_get_messages_sticker_set(sticker_set_id_, std::move(set_ptr), false,
-                                                          "ReloadSpecialStickerSetQuery");
+      // sticker_set_id_ can't be changed by this call, but can become invalid in case of an error
+      sticker_set_id_ = td_->stickers_manager_->on_get_messages_sticker_set(sticker_set_id_, std::move(set_ptr), false,
+                                                                            "ReloadSpecialStickerSetQuery");
     }
     if (!sticker_set_id_.is_valid()) {
       return on_error(Status::Error(500, "Failed to add special sticker set"));
@@ -1582,10 +1582,8 @@ class SendAnimatedEmojiClicksQuery final : public Td::ResultHandler {
 template <class StorerT>
 void StickersManager::FoundStickers::store(StorerT &storer) const {
   StickersManager *stickers_manager = storer.context()->td().get_actor_unsafe()->stickers_manager_.get();
-  td::store(narrow_cast<int32>(sticker_ids_.size()), storer);
-  for (auto sticker_id : sticker_ids_) {
-    stickers_manager->store_sticker(sticker_id, false, storer, "FoundStickers");
-  }
+  td::store(sticker_ids_, storer,
+            [&](FileId sticker_id) { stickers_manager->store_sticker(sticker_id, false, storer, "FoundStickers"); });
   td::store(cache_time_, storer);
   store_time(next_reload_time_, storer);
 }
@@ -1593,11 +1591,7 @@ void StickersManager::FoundStickers::store(StorerT &storer) const {
 template <class ParserT>
 void StickersManager::FoundStickers::parse(ParserT &parser) {
   StickersManager *stickers_manager = parser.context()->td().get_actor_unsafe()->stickers_manager_.get();
-  int32 size = parser.fetch_int();
-  sticker_ids_.resize(size);
-  for (auto &sticker_id : sticker_ids_) {
-    sticker_id = stickers_manager->parse_sticker(false, parser);
-  }
+  td::parse(sticker_ids_, parser, [&] { return stickers_manager->parse_sticker(false, parser); });
   td::parse(cache_time_, parser);
   parse_time(next_reload_time_, parser);
 }
@@ -1614,20 +1608,15 @@ class StickersManager::StickerListLogEvent {
   template <class StorerT>
   void store(StorerT &storer) const {
     StickersManager *stickers_manager = storer.context()->td().get_actor_unsafe()->stickers_manager_.get();
-    td::store(narrow_cast<int32>(sticker_ids.size()), storer);
-    for (auto sticker_id : sticker_ids) {
+    td::store(sticker_ids, storer, [&](FileId sticker_id) {
       stickers_manager->store_sticker(sticker_id, false, storer, "StickerListLogEvent");
-    }
+    });
   }
 
   template <class ParserT>
   void parse(ParserT &parser) {
     StickersManager *stickers_manager = parser.context()->td().get_actor_unsafe()->stickers_manager_.get();
-    int32 size = parser.fetch_int();
-    sticker_ids.resize(size);
-    for (auto &sticker_id : sticker_ids) {
-      sticker_id = stickers_manager->parse_sticker(false, parser);
-    }
+    td::parse(sticker_ids, parser, [&] { return stickers_manager->parse_sticker(false, parser); });
   }
 };
 
@@ -1945,10 +1934,10 @@ void StickersManager::on_load_special_sticker_set(const SpecialStickerSetType &t
 
     // failed to load the special sticker set; repeat after some time
     create_actor<SleepActor>("RetryLoadSpecialStickerSetActor", Random::fast(300, 600),
-                             PromiseCreator::lambda([actor_id = actor_id(this), type](Unit) mutable {
+                             [actor_id = actor_id(this), type]() mutable {
                                send_closure(actor_id, &StickersManager::load_special_sticker_set_by_type,
                                             std::move(type));
-                             }))
+                             })
         .release();
     return;
   }
@@ -2242,7 +2231,7 @@ td_api::object_ptr<td_api::emojis> StickersManager::get_sticker_emojis_object(co
       if (sticker_set != nullptr) {
         auto it = sticker_set->sticker_emojis_map_.find(sticker_id);
         if (it != sticker_set->sticker_emojis_map_.end()) {
-          for (auto emoji : it->second) {
+          for (const auto &emoji : it->second) {
             add_emoji(emoji);
           }
         }
@@ -2648,27 +2637,9 @@ void StickersManager::load_premium_gift_sticker(int32 month_count, int64 star_co
   pending_get_premium_gift_option_sticker_queries_.push_back(std::move(query_promise));
 }
 
-void StickersManager::load_ton_gift_sticker(int64 ton_count, Promise<td_api::object_ptr<td_api::sticker>> &&promise) {
-  if (get_ton_gift_sticker_set() != nullptr) {
-    return return_ton_gift_sticker(ton_count, std::move(promise));
-  }
-  auto query_promise = PromiseCreator::lambda(
-      [actor_id = actor_id(this), ton_count, promise = std::move(promise)](Result<Unit> &&result) mutable {
-        if (result.is_error()) {
-          return promise.set_error(result.move_as_error());
-        }
-        send_closure(actor_id, &StickersManager::return_ton_gift_sticker, ton_count, std::move(promise));
-      });
-  pending_get_ton_gift_sticker_queries_.push_back(std::move(query_promise));
-}
-
 void StickersManager::return_premium_gift_sticker(int32 month_count, int64 star_count,
                                                   Promise<td_api::object_ptr<td_api::sticker>> &&promise) {
   promise.set_value(get_premium_gift_sticker_object(month_count, star_count));
-}
-
-void StickersManager::return_ton_gift_sticker(int64 ton_count, Promise<td_api::object_ptr<td_api::sticker>> &&promise) {
-  promise.set_value(get_ton_gift_sticker_object(ton_count));
 }
 
 const StickersManager::StickerSet *StickersManager::get_animated_emoji_sticker_set() {
@@ -2932,7 +2903,7 @@ FileId StickersManager::on_get_sticker(unique_ptr<Sticker> new_sticker, bool rep
 
         CustomEmojiLogEvent log_event(file_id);
         G()->td_db()->get_sqlite_pmc()->set(get_custom_emoji_database_key(custom_emoji_id),
-                                            log_event_store(log_event).as_slice().str(), Auto());
+                                            log_event_store(log_event, true).as_slice().str(), Auto());
       }
     }
   }
@@ -3075,36 +3046,6 @@ StickersManager::StickerSet *StickersManager::get_sticker_set(StickerSetId stick
 
 const StickersManager::StickerSet *StickersManager::get_sticker_set(StickerSetId sticker_set_id) const {
   return sticker_sets_.get_pointer(sticker_set_id);
-}
-
-StickerSetId StickersManager::get_sticker_set_id(const tl_object_ptr<telegram_api::InputStickerSet> &set_ptr) {
-  CHECK(set_ptr != nullptr);
-  switch (set_ptr->get_id()) {
-    case telegram_api::inputStickerSetEmpty::ID:
-      return StickerSetId();
-    case telegram_api::inputStickerSetID::ID:
-      return StickerSetId(static_cast<const telegram_api::inputStickerSetID *>(set_ptr.get())->id_);
-    case telegram_api::inputStickerSetShortName::ID:
-      LOG(ERROR) << "Receive sticker set by its short name";
-      return search_sticker_set(static_cast<const telegram_api::inputStickerSetShortName *>(set_ptr.get())->short_name_,
-                                false, Auto());
-    case telegram_api::inputStickerSetAnimatedEmoji::ID:
-    case telegram_api::inputStickerSetAnimatedEmojiAnimations::ID:
-    case telegram_api::inputStickerSetPremiumGifts::ID:
-    case telegram_api::inputStickerSetEmojiGenericAnimations::ID:
-    case telegram_api::inputStickerSetEmojiDefaultStatuses::ID:
-    case telegram_api::inputStickerSetEmojiDefaultTopicIcons::ID:
-    case telegram_api::inputStickerSetEmojiChannelDefaultStatuses::ID:
-    case telegram_api::inputStickerSetTonGifts::ID:
-      LOG(ERROR) << "Receive special sticker set " << to_string(set_ptr);
-      return add_special_sticker_set(SpecialStickerSetType(set_ptr)).id_;
-    case telegram_api::inputStickerSetDice::ID:
-      LOG(ERROR) << "Receive special sticker set " << to_string(set_ptr);
-      return StickerSetId();
-    default:
-      UNREACHABLE();
-      return StickerSetId();
-  }
 }
 
 StickerSetId StickersManager::add_sticker_set(tl_object_ptr<telegram_api::InputStickerSet> &&set_ptr) {
@@ -3781,9 +3722,11 @@ StickerSetId StickersManager::on_get_messages_sticker_set(StickerSetId sticker_s
       LOG(ERROR) << "Receive unexpected stickerSetNotModified from " << source;
     } else {
       auto s = get_sticker_set(sticker_set_id);
-      CHECK(s != nullptr);
-      CHECK(s->is_inited_);
-      CHECK(s->was_loaded_);
+      if (s == nullptr || !s->is_inited_ || !s->was_loaded_) {
+        LOG(ERROR) << "Receive unexpected stickerSetNotModified for " << sticker_set_id << " from " << source;
+        on_load_sticker_set_fail(sticker_set_id, Status::Error(500, "Receive invalid response"));
+        return StickerSetId();
+      }
 
       s->is_loaded_ = true;
       s->expires_at_ = G()->unix_time() +
@@ -4040,6 +3983,11 @@ void StickersManager::on_get_installed_sticker_sets(StickerType sticker_type,
   int32 constructor_id = stickers_ptr->get_id();
   if (constructor_id == telegram_api::messages_allStickersNotModified::ID) {
     LOG(INFO) << sticker_type << " stickers are not modified";
+    if (!are_installed_sticker_sets_loaded_[type]) {
+      // keep already known installed sticker sets
+      auto installed_sticker_set_ids = installed_sticker_set_ids_[type];
+      on_load_installed_sticker_sets_finished(sticker_type, std::move(installed_sticker_set_ids));
+    }
     return;
   }
   CHECK(constructor_id == telegram_api::messages_allStickers::ID);
@@ -4240,8 +4188,9 @@ vector<FileId> StickersManager::get_stickers(StickerType sticker_type, string qu
     return {};
   }
 
-  if (limit <= 0) {
-    promise.set_error(400, "Parameter limit must be positive");
+  auto limit_status = check_limit(limit, false);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
   }
 
@@ -4531,12 +4480,7 @@ void StickersManager::search_stickers(StickerType sticker_type, string emoji, co
   if (limit == 0) {
     return promise.set_value(get_stickers_object({}));
   }
-  if (limit < 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
-  if (limit > MAX_FOUND_STICKERS) {
-    limit = MAX_FOUND_STICKERS;
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true, MAX_FOUND_STICKERS, true));
 
   remove_emoji_modifiers_in_place(emoji, false);
   if (!query.empty() || offset > 0) {
@@ -4656,7 +4600,7 @@ void StickersManager::on_search_stickers_succeeded(StickerType sticker_type, con
   if (G()->use_sqlite_pmc() && !G()->close_flag() && need_save_to_database) {
     LOG(INFO) << "Save " << sticker_type << " stickers for " << emoji << " to database";
     G()->td_db()->get_sqlite_pmc()->set(get_found_stickers_database_key(sticker_type, emoji),
-                                        log_event_store(found_stickers).as_slice().str(), Auto());
+                                        log_event_store(found_stickers, true).as_slice().str(), Auto());
   }
 
   return on_search_stickers_finished(sticker_type, emoji, found_stickers);
@@ -4684,7 +4628,8 @@ void StickersManager::on_find_stickers_by_query_success(
     case telegram_api::messages_foundStickersNotModified::ID: {
       auto it = found_stickers_[type].find(emoji);
       if (it == found_stickers_[type].end()) {
-        return on_find_stickers_fail(emoji, Status::Error(500, "Receive messages.foundStickerNotModified"));
+        return on_find_stickers_by_query_fail(sticker_type, emoji,
+                                              Status::Error(500, "Receive messages.foundStickerNotModified"));
       }
       auto &found_stickers = it->second;
       found_stickers.next_reload_time_ = Time::now() + found_stickers.cache_time_;
@@ -4714,7 +4659,8 @@ void StickersManager::on_find_stickers_by_query_fail(StickerType sticker_type, c
   auto type = static_cast<int32>(sticker_type);
   if (found_stickers_[type].count(emoji) != 0) {
     found_stickers_[type][emoji].cache_time_ = Random::fast(40, 80);
-    return on_find_stickers_success(emoji, telegram_api::make_object<telegram_api::messages_stickersNotModified>());
+    return on_find_stickers_by_query_success(
+        sticker_type, emoji, false, telegram_api::make_object<telegram_api::messages_foundStickersNotModified>());
   }
 
   on_search_stickers_failed(sticker_type, emoji, std::move(error));
@@ -4829,12 +4775,10 @@ void StickersManager::on_find_custom_emojis_fail(const string &emoji, Status &&e
 
 void StickersManager::get_premium_stickers(int32 limit, Promise<td_api::object_ptr<td_api::stickers>> &&promise) {
   TRY_STATUS_PROMISE(promise, G()->close_status());
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true, MAX_FOUND_STICKERS, true));
 
   if (limit == 0) {
     return promise.set_value(get_stickers_object({}));
-  }
-  if (limit > MAX_FOUND_STICKERS) {
-    limit = MAX_FOUND_STICKERS;
   }
 
   MultiPromiseActorSafe mpas{"GetPremiumStickersMultiPromiseActor"};
@@ -5001,8 +4945,9 @@ std::pair<int32, vector<StickerSetId>> StickersManager::search_installed_sticker
   LOG(INFO) << "Search installed " << sticker_type << " sticker sets with query = \"" << query
             << "\" and limit = " << limit;
 
-  if (limit < 0) {
-    promise.set_error(400, "Limit must be non-negative");
+  auto limit_status = check_limit(limit, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
   }
 
@@ -5329,13 +5274,14 @@ string StickersManager::get_sticker_set_database_value(const StickerSet *s, bool
   LogEventStorerCalcLength storer_calc_length;
   store_sticker_set(s, with_stickers, storer_calc_length, source);
 
-  BufferSlice value_buffer{storer_calc_length.get_length()};
+  BufferSlice value_buffer{storer_calc_length.get_length() + sizeof(uint32)};
   auto value = value_buffer.as_mutable_slice();
 
   LOG(DEBUG) << "Serialized size of " << s->id_ << " is " << value.size();
 
   LogEventStorerUnsafe storer_unsafe(value.ubegin());
   store_sticker_set(s, with_stickers, storer_unsafe, source);
+  add_log_event_checksum(value);
 
   return value.str();
 }
@@ -5477,6 +5423,14 @@ void StickersManager::on_load_sticker_set_from_database(StickerSetId sticker_set
     LOG_IF(ERROR, sticker_set->is_changed_) << sticker_set_id << " with" << (with_stickers ? "" : "out")
                                             << " stickers was changed before it is loaded from database";
     LogEventParser parser(value);
+    if (parser.get_error() != nullptr) {
+      LOG(ERROR) << "Failed to load " << sticker_set_id << " from database: " << parser.get_status();
+      G()->td_db()->get_sqlite_pmc()->erase(with_stickers ? get_full_sticker_set_database_key(sticker_set_id)
+                                                          : get_sticker_set_database_key(sticker_set_id),
+                                            Auto());
+      return do_reload_sticker_set(sticker_set_id, get_input_sticker_set(sticker_set), 0, Auto(),
+                                   "on_load_sticker_set_from_database");
+    }
     parse_sticker_set(sticker_set, parser);
     parser.fetch_end();
     if (sticker_set->is_changed_) {
@@ -6711,7 +6665,7 @@ void StickersManager::on_get_default_custom_emoji_ids(
   are_default_custom_emoji_ids_being_loaded_[index] = false;
 
   if (r_emoji_list.is_error()) {
-    fail_promises(default_custom_emoji_ids_load_queries_[index], r_emoji_list.move_as_error());
+    fail_promises(default_custom_emoji_ids_load_queries_[index], r_emoji_list.error().clone());
     fail_promises(default_emoji_statuses_load_queries_[index], r_emoji_list.move_as_error());
     return;
   }
@@ -6743,7 +6697,7 @@ void StickersManager::on_get_default_custom_emoji_ids(
   if (G()->use_sqlite_pmc()) {
     CustomEmojiIdsLogEvent log_event(custom_emoji_ids, hash);
     G()->td_db()->get_sqlite_pmc()->set(get_sticker_list_type_database_key(sticker_list_type),
-                                        log_event_store(log_event).as_slice().str(), Auto());
+                                        log_event_store(log_event, true).as_slice().str(), Auto());
   }
 
   on_get_default_custom_emoji_ids_success(sticker_list_type, std::move(custom_emoji_ids), hash);
@@ -6895,12 +6849,12 @@ void StickersManager::choose_animated_emoji_click_sticker(const StickerSet *stic
     next_click_animated_emoji_message_time_ = now + MIN_ANIMATED_EMOJI_CLICK_DELAY;
     promise.set_value(get_sticker_object(result.second, false, true));
   } else {
-    create_actor<SleepActor>("SendClickAnimatedEmojiMessageResponse", next_click_animated_emoji_message_time_ - now,
-                             PromiseCreator::lambda([actor_id = actor_id(this), sticker_id = result.second,
-                                                     promise = std::move(promise)](Unit) mutable {
-                               send_closure(actor_id, &StickersManager::send_click_animated_emoji_message_response,
-                                            sticker_id, std::move(promise));
-                             }))
+    create_actor<SleepActor>(
+        "SendClickAnimatedEmojiMessageResponse", next_click_animated_emoji_message_time_ - now,
+        [actor_id = actor_id(this), sticker_id = result.second, promise = std::move(promise)]() mutable {
+          send_closure(actor_id, &StickersManager::send_click_animated_emoji_message_response, sticker_id,
+                       std::move(promise));
+        })
         .release();
     next_click_animated_emoji_message_time_ += MIN_ANIMATED_EMOJI_CLICK_DELAY;
   }
@@ -7111,10 +7065,10 @@ void StickersManager::schedule_update_animated_emoji_clicked(const StickerSet *s
       return;
     }
     create_actor<SleepActor>("SendUpdateAnimatedEmojiClicked", start_time + click.second - now,
-                             PromiseCreator::lambda([actor_id = actor_id(this), message_full_id, sticker_id](Unit) {
+                             [actor_id = actor_id(this), message_full_id, sticker_id] {
                                send_closure(actor_id, &StickersManager::send_update_animated_emoji_clicked,
                                             message_full_id, sticker_id);
-                             }))
+                             })
         .release();
   }
   next_update_animated_emoji_clicked_time_ = start_time + clicks.back().second + MIN_ANIMATED_EMOJI_CLICK_DELAY;
@@ -7186,8 +7140,9 @@ std::pair<int32, vector<StickerSetId>> StickersManager::get_archived_sticker_set
                                                                                   StickerSetId offset_sticker_set_id,
                                                                                   int32 limit, bool force,
                                                                                   Promise<Unit> &&promise) {
-  if (limit <= 0) {
-    promise.set_error(400, "Parameter limit must be positive");
+  auto limit_status = check_limit(limit, false);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
   }
 
@@ -7278,8 +7233,9 @@ td_api::object_ptr<td_api::trendingStickerSets> StickersManager::get_featured_st
     return {};
   }
 
-  if (limit < 0) {
-    promise.set_error(400, "Parameter limit must be non-negative");
+  auto limit_status = check_limit(limit, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
   }
   if (limit == 0) {
@@ -7424,10 +7380,15 @@ void StickersManager::on_get_featured_sticker_sets(
   int32 constructor_id = sticker_sets_ptr->get_id();
   if (constructor_id == telegram_api::messages_featuredStickersNotModified::ID) {
     LOG(INFO) << "Trending sticker sets are not modified";
-    auto *stickers = static_cast<const telegram_api::messages_featuredStickersNotModified *>(sticker_sets_ptr.get());
-    if (offset >= 0 && generation == old_featured_sticker_set_generation_[type]) {
-      set_old_featured_sticker_set_count(sticker_type, stickers->count_);
-      fix_old_featured_sticker_set_count(sticker_type);
+    if (offset >= 0) {
+      if (generation == old_featured_sticker_set_generation_[type]) {
+        // there are no more old sticker sets
+        auto known_count = static_cast<int32>(old_featured_sticker_set_ids_[type].size());
+        set_old_featured_sticker_set_count(sticker_type, known_count);
+        on_load_old_featured_sticker_sets_finished(sticker_type, generation, {});
+      }
+    } else if (!are_featured_sticker_sets_loaded_[type]) {
+      on_load_featured_sticker_sets_finished(sticker_type, {}, are_featured_sticker_sets_premium_[type]);
     }
     send_update_featured_sticker_sets(sticker_type);
     return;
@@ -7486,7 +7447,7 @@ void StickersManager::on_get_featured_sticker_sets(
         CHECK(old_featured_sticker_set_ids_[type].size() % OLD_FEATURED_STICKER_SET_SLICE_SIZE == 0);
         StickerSetListLogEvent log_event(featured_sticker_set_ids, false);
         G()->td_db()->get_sqlite_pmc()->set(PSTRING() << "sssoldfeatured" << old_featured_sticker_set_ids_[type].size(),
-                                            log_event_store(log_event).as_slice().str(), Auto());
+                                            log_event_store(log_event, true).as_slice().str(), Auto());
       }
       on_load_old_featured_sticker_sets_finished(sticker_type, generation, std::move(featured_sticker_set_ids));
     }
@@ -7504,7 +7465,7 @@ void StickersManager::on_get_featured_sticker_sets(
     LOG(INFO) << "Save trending sticker sets to database";
     StickerSetListLogEvent log_event(featured_sticker_set_ids_[type], are_featured_sticker_sets_premium_[type]);
     G()->td_db()->get_sqlite_pmc()->set(PSTRING() << "sssfeatured" << get_featured_sticker_suffix(sticker_type),
-                                        log_event_store(log_event).as_slice().str(), Auto());
+                                        log_event_store(log_event, true).as_slice().str(), Auto());
   }
 }
 
@@ -7685,14 +7646,14 @@ void StickersManager::on_load_old_featured_sticker_sets_from_database(StickerTyp
 }
 
 void StickersManager::on_load_old_featured_sticker_sets_finished(StickerType sticker_type, uint32 generation,
-                                                                 vector<StickerSetId> &&featured_sticker_set_ids) {
+                                                                 vector<StickerSetId> &&old_featured_sticker_set_ids) {
   auto type = static_cast<int32>(sticker_type);
   if (generation != old_featured_sticker_set_generation_[type]) {
     fix_old_featured_sticker_set_count(sticker_type);  // must never be needed
     return;
   }
   CHECK(sticker_type == StickerType::Regular);
-  append(old_featured_sticker_set_ids_[type], std::move(featured_sticker_set_ids));
+  append(old_featured_sticker_set_ids_[type], std::move(old_featured_sticker_set_ids));
   fix_old_featured_sticker_set_count(sticker_type);
   set_promises(load_old_featured_sticker_sets_queries_);
 }
@@ -8191,7 +8152,7 @@ void StickersManager::create_new_sticker_set(UserId user_id, string title, strin
 }
 
 void StickersManager::upload_sticker_file(UserId user_id, FileId file_id, Promise<Unit> &&promise) {
-  if (td_->file_manager_->get_file_view(file_id).get_type() == FileType::Sticker) {
+  if (get_sticker(file_id) != nullptr) {
     CHECK(get_input_media(file_id, nullptr, nullptr, string()) == nullptr);
   } else {
     CHECK(td_->documents_manager_->get_input_media(file_id, nullptr, nullptr) == nullptr);
@@ -8251,12 +8212,9 @@ void StickersManager::do_upload_sticker_file(UserId user_id, FileUploadId file_u
     return promise.set_error(400, "Have no access to the user");
   }
 
-  FileView file_view = td_->file_manager_->get_file_view(file_upload_id.get_file_id());
-  FileType file_type = file_view.get_type();
-
   bool had_input_file = input_file != nullptr;
   auto input_media = [&] {
-    if (file_type == FileType::Sticker) {
+    if (get_sticker(file_upload_id.get_file_id()) != nullptr) {
       return get_input_media(file_upload_id.get_file_id(), std::move(input_file), nullptr, string());
     } else {
       return td_->documents_manager_->get_input_media(file_upload_id.get_file_id(), std::move(input_file), nullptr);
@@ -8293,9 +8251,8 @@ void StickersManager::on_uploaded_sticker_file(FileUploadId file_upload_id, bool
   CHECK(document_id == telegram_api::document::ID);
 
   auto file_id = file_upload_id.get_file_id();
-  FileView file_view = td_->file_manager_->get_file_view(file_id);
-  FileType file_type = file_view.get_type();
-  auto expected_document_type = file_type == FileType::Sticker ? Document::Type::Sticker : Document::Type::General;
+  bool is_sticker = get_sticker(file_id) != nullptr;
+  auto expected_document_type = is_sticker ? Document::Type::Sticker : Document::Type::General;
 
   auto parsed_document = td_->documents_manager_->on_get_document(
       move_tl_object_as<telegram_api::document>(document_ptr), DialogId(), false, false);
@@ -8325,7 +8282,7 @@ void StickersManager::on_uploaded_sticker_file(FileUploadId file_upload_id, bool
   }
 
   if (parsed_document.file_id != file_id) {
-    if (file_type == FileType::Sticker) {
+    if (is_sticker) {
       merge_stickers(parsed_document.file_id, file_id);
     } else {
       // must not delete the old document, because the file_id could be used for simultaneous URL uploads
@@ -8752,9 +8709,7 @@ void StickersManager::set_sticker_mask_position(const td_api::object_ptr<td_api:
 
 void StickersManager::get_created_sticker_sets(StickerSetId offset_sticker_set_id, int32 limit,
                                                Promise<td_api::object_ptr<td_api::stickerSets>> &&promise) {
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   auto query_promise = PromiseCreator::lambda(
       [actor_id = actor_id(this), promise = std::move(promise)](
           Result<telegram_api::object_ptr<telegram_api::messages_myStickers>> r_my_stickers) mutable {
@@ -8883,8 +8838,8 @@ void StickersManager::send_update_installed_sticker_sets(bool from_database) {
         if (G()->use_sqlite_pmc() && !from_database && !G()->close_flag()) {
           LOG(INFO) << "Save installed " << sticker_type << " sticker sets to database";
           StickerSetListLogEvent log_event(installed_sticker_set_ids_[type], false);
-          G()->td_db()->get_sqlite_pmc()->set(PSTRING() << "sss" << type, log_event_store(log_event).as_slice().str(),
-                                              Auto());
+          G()->td_db()->get_sqlite_pmc()->set(PSTRING() << "sss" << type,
+                                              log_event_store(log_event, true).as_slice().str(), Auto());
         }
       }
     }
@@ -9068,6 +9023,9 @@ void StickersManager::on_get_recent_stickers(bool is_repair, bool is_attached,
       return on_get_recent_stickers_failed(true, is_attached, Status::Error(500, "Failed to reload recent stickers"));
     }
     LOG(INFO) << (is_attached ? "Attached r" : "R") << "ecent stickers are not modified";
+    if (!are_recent_stickers_loaded_[is_attached]) {
+      on_load_recent_stickers_finished(is_attached, {});
+    }
     return;
   }
   CHECK(constructor_id == telegram_api::messages_recentStickers::ID);
@@ -9311,8 +9269,8 @@ void StickersManager::save_recent_stickers_to_database(bool is_attached) {
   if (G()->use_sqlite_pmc() && !G()->close_flag()) {
     LOG(INFO) << "Save recent " << (is_attached ? "attached " : "") << "stickers to database";
     StickerListLogEvent log_event(recent_sticker_ids_[is_attached]);
-    G()->td_db()->get_sqlite_pmc()->set(is_attached ? "ssr1" : "ssr0", log_event_store(log_event).as_slice().str(),
-                                        Auto());
+    G()->td_db()->get_sqlite_pmc()->set(is_attached ? "ssr1" : "ssr0",
+                                        log_event_store(log_event, true).as_slice().str(), Auto());
   }
 }
 
@@ -9464,6 +9422,9 @@ void StickersManager::on_get_favorite_stickers(
       return on_get_favorite_stickers_failed(true, Status::Error(500, "Failed to reload favorite stickers"));
     }
     LOG(INFO) << "Favorite stickers are not modified";
+    if (!are_favorite_stickers_loaded_) {
+      on_load_favorite_stickers_finished({});
+    }
     return;
   }
   CHECK(constructor_id == telegram_api::messages_favedStickers::ID);
@@ -9525,45 +9486,8 @@ void StickersManager::add_favorite_sticker(const tl_object_ptr<td_api::InputFile
     return;
   }
 
-  TRY_RESULT_PROMISE(promise, file_id,
+  TRY_RESULT_PROMISE(promise, sticker_id,
                      td_->file_manager_->get_input_file_id(FileType::Sticker, input_file, DialogId(), false, false));
-
-  add_favorite_sticker_impl(file_id, true, std::move(promise));
-}
-
-void StickersManager::send_fave_sticker_query(FileId sticker_id, bool unsave, Promise<Unit> &&promise) {
-  TRY_STATUS_PROMISE(promise, G()->close_status());
-
-  // TODO invokeAfter and log event
-  auto file_view = td_->file_manager_->get_file_view(sticker_id);
-  const auto *full_remote_location = file_view.get_full_remote_location();
-  CHECK(full_remote_location != nullptr);
-  CHECK(full_remote_location->is_document());
-  CHECK(!full_remote_location->is_web());
-  td_->create_handler<FaveStickerQuery>(std::move(promise))
-      ->send(sticker_id, full_remote_location->as_input_document(), unsave);
-}
-
-void StickersManager::add_favorite_sticker_by_id(FileId sticker_id) {
-  // TODO log event
-  add_favorite_sticker_impl(sticker_id, false, Auto());
-}
-
-void StickersManager::add_favorite_sticker_impl(FileId sticker_id, bool add_on_server, Promise<Unit> &&promise) {
-  CHECK(!td_->auth_manager_->is_bot());
-
-  if (!are_favorite_stickers_loaded_) {
-    load_favorite_stickers(
-        PromiseCreator::lambda([sticker_id, add_on_server, promise = std::move(promise)](Result<> result) mutable {
-          if (result.is_ok()) {
-            send_closure(G()->stickers_manager(), &StickersManager::add_favorite_sticker_impl, sticker_id,
-                         add_on_server, std::move(promise));
-          } else {
-            promise.set_error(result.move_as_error());
-          }
-        }));
-    return;
-  }
 
   auto is_equal = [sticker_id](FileId file_id) {
     return file_id == sticker_id || (file_id.get_remote() == sticker_id.get_remote() && sticker_id.get_remote() != 0);
@@ -9582,8 +9506,8 @@ void StickersManager::add_favorite_sticker_impl(FileId sticker_id, bool add_on_s
   if (sticker == nullptr) {
     return promise.set_error(400, "Sticker not found");
   }
-  if (!sticker->set_id_.is_valid() &&
-      (!add_on_server || (sticker->format_ != StickerFormat::Webp && sticker->format_ != StickerFormat::Webm))) {
+  if (!sticker->set_id_.is_valid() && sticker->format_ != StickerFormat::Webp &&
+      sticker->format_ != StickerFormat::Webm) {
     return promise.set_error(400, "The sticker must be from a sticker set");
   }
   if (sticker->type_ == StickerType::CustomEmoji) {
@@ -9609,9 +9533,20 @@ void StickersManager::add_favorite_sticker_impl(FileId sticker_id, bool add_on_s
   }
 
   send_update_favorite_stickers();
-  if (add_on_server) {
-    send_fave_sticker_query(sticker_id, false, std::move(promise));
-  }
+  send_fave_sticker_query(sticker_id, false, std::move(promise));
+}
+
+void StickersManager::send_fave_sticker_query(FileId sticker_id, bool unsave, Promise<Unit> &&promise) {
+  TRY_STATUS_PROMISE(promise, G()->close_status());
+
+  // TODO invokeAfter and log event
+  auto file_view = td_->file_manager_->get_file_view(sticker_id);
+  const auto *full_remote_location = file_view.get_full_remote_location();
+  CHECK(full_remote_location != nullptr);
+  CHECK(full_remote_location->is_document());
+  CHECK(!full_remote_location->is_web());
+  td_->create_handler<FaveStickerQuery>(std::move(promise))
+      ->send(sticker_id, full_remote_location->as_input_document(), unsave);
 }
 
 void StickersManager::remove_favorite_sticker(const tl_object_ptr<td_api::InputFile> &input_file,
@@ -9671,7 +9606,7 @@ void StickersManager::save_favorite_stickers_to_database() {
   if (G()->use_sqlite_pmc() && !G()->close_flag()) {
     LOG(INFO) << "Save favorite stickers to database";
     StickerListLogEvent log_event(favorite_sticker_ids_);
-    G()->td_db()->get_sqlite_pmc()->set("ssfav", log_event_store(log_event).as_slice().str(), Auto());
+    G()->td_db()->get_sqlite_pmc()->set("ssfav", log_event_store(log_event, true).as_slice().str(), Auto());
   }
 }
 
@@ -9772,8 +9707,14 @@ vector<std::pair<string, string>> StickersManager::search_language_emojis(const 
   auto key = get_language_emojis_database_key(language_code, text);
   vector<std::pair<string, string>> result;
   G()->td_db()->get_sqlite_sync_pmc()->get_by_prefix(key, [&text, &result](Slice key, Slice value) {
+    if (!check_utf8(key) || !check_utf8(value)) {
+      LOG(ERROR) << "Have invalid emoji keyword in the database";
+      return true;
+    }
     for (const auto &emoji : full_split(value, '$')) {
-      result.emplace_back(emoji.str(), PSTRING() << text << key);
+      if (!emoji.empty()) {
+        result.emplace_back(emoji.str(), PSTRING() << text << key);
+      }
     }
     return true;
   });
@@ -9784,7 +9725,13 @@ vector<string> StickersManager::get_keyword_language_emojis(const string &langua
   LOG(INFO) << "Get emoji for \"" << text << "\" in language " << language_code;
   auto key = get_language_emojis_database_key(language_code, text);
   string emojis = G()->td_db()->get_sqlite_sync_pmc()->get(key);
-  return full_split(emojis, '$');
+  if (!check_utf8(emojis)) {
+    LOG(ERROR) << "Have invalid emojis for keyword \"" << text << "\" in language " << language_code;
+    return {};
+  }
+  auto result = full_split(emojis, '$');
+  td::remove_if(result, [](const string &emoji) { return emoji.empty(); });
+  return result;
 }
 
 string StickersManager::get_emoji_language_codes_database_key(const vector<string> &language_codes) {
@@ -9901,7 +9848,7 @@ vector<string> StickersManager::get_emoji_language_codes(const vector<string> &i
   if (it == emoji_language_codes_.end()) {
     it = emoji_language_codes_.emplace(key, full_split(G()->td_db()->get_sqlite_sync_pmc()->get(key), '$')).first;
     td::remove_if(it->second, [](const string &language_code) {
-      if (language_code.empty() || language_code.find('$') != string::npos) {
+      if (language_code.empty() || language_code.find('$') != string::npos || !check_utf8(language_code)) {
         LOG(ERROR) << "Loaded language_code \"" << language_code << '"';
         return true;
       }
@@ -10346,7 +10293,7 @@ void StickersManager::on_get_emoji_groups(
 
       if (!used_language_codes.empty() && G()->use_sqlite_pmc()) {
         G()->td_db()->get_sqlite_pmc()->set(get_emoji_groups_database_key(group_type),
-                                            log_event_store(group_list).as_slice().str(), Auto());
+                                            log_event_store(group_list, true).as_slice().str(), Auto());
       }
 
       auto custom_emoji_ids = group_list.get_icon_custom_emoji_ids();

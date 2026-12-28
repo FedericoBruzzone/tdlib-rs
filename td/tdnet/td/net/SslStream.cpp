@@ -161,7 +161,7 @@ class SslStreamImpl {
       X509_VERIFY_PARAM_set1_ip_asc(param, r_ip_address.ok().get_ip_str().c_str());
     } else {
       LOG(DEBUG) << "Set verification host to " << host;
-      X509_VERIFY_PARAM_set1_host(param, host.c_str(), 0);
+      X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
     }
 #else
 #warning DANGEROUS! HTTPS HOST WILL NOT BE CHECKED. INSTALL OPENSSL >= 1.0.2 OR IMPLEMENT HTTPS HOST CHECK MANUALLY
@@ -395,7 +395,7 @@ SslStream::SslStream(SslStream &&) noexcept = default;
 SslStream &SslStream::operator=(SslStream &&) noexcept = default;
 SslStream::~SslStream() = default;
 
-Result<SslStream> SslStream::create(CSlice host, SslCtx ssl_ctx, bool check_ip_address_as_host) {
+Result<SslStream> SslStream::create(CSlice host, SslCtx ssl_ctx, bool use_ip_address_as_host) {
   return Status::Error("Not supported in Emscripten");
 }
 

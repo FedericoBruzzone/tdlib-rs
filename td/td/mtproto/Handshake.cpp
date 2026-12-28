@@ -102,6 +102,10 @@ Status AuthKeyHandshake::on_res_pq(Slice message, Callback *connection, PublicRs
   }
   auto rsa_key = r_rsa_key.move_as_ok();
 
+  if (res_pq->pq_.size() > 8u || (res_pq->pq_.size() == 8u && (res_pq->pq_[0] & 128) != 0)) {
+    return Status::Error("Receive too big pq");
+  }
+
   string p;
   string q;
   if (pq_factorize(res_pq->pq_, &p, &q) == -1) {
@@ -220,10 +224,11 @@ Status AuthKeyHandshake::on_server_dh_params(Slice message, Callback *connection
 
   server_time_diff_ = dh_inner_data.server_time_ - Time::now();
 
+  TRY_STATUS(DhHandshake::check_config(dh_inner_data.g_, dh_inner_data.dh_prime_, dh_callback));
+
   DhHandshake handshake;
   handshake.set_config(dh_inner_data.g_, dh_inner_data.dh_prime_);
-  handshake.set_g_a(dh_inner_data.g_a_);
-  TRY_STATUS(handshake.run_checks(false, dh_callback));
+  TRY_STATUS(handshake.set_g_a(dh_inner_data.g_a_));
   string g_b = handshake.get_g_b();
   auto auth_key_params = handshake.gen_key();
 
@@ -325,6 +330,10 @@ Status AuthKeyHandshake::on_start(Callback *connection) {
 }
 
 Status AuthKeyHandshake::on_message(Slice message, Callback *connection, AuthKeyHandshakeContext *context) {
+  if (state_ == State::Finish) {
+    LOG(WARNING) << "Ignore a message received after the handshake has finished";
+    return Status::OK();
+  }
   Status status = [&] {
     switch (state_) {
       case State::ResPQ:
@@ -338,7 +347,7 @@ Status AuthKeyHandshake::on_message(Slice message, Callback *connection, AuthKey
     }
   }();
   if (status.is_error()) {
-    LOG(WARNING) << "Failed to process hasdshake response in state " << state_ << ": " << status.message();
+    LOG(WARNING) << "Failed to process handshake response in state " << state_ << ": " << status.message();
     clear();
   }
   return status;

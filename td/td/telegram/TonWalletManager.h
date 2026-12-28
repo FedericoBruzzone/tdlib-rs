@@ -45,6 +45,8 @@ class TonWalletManager final : public Actor {
 
   void reload_wallet_state(Promise<Unit> &&promise);
 
+  void on_wallet_transaction_sent();
+
   void get_existing_wallet_balance(Promise<td_api::object_ptr<td_api::walletBotBalance>> &&promise);
 
   void get_user_addresses(vector<UserId> user_ids,
@@ -75,6 +77,9 @@ class TonWalletManager final : public Actor {
                                 bool is_comment_encrypted, int32 sending_id,
                                 Promise<td_api::object_ptr<td_api::tonWalletTransferResult>> &&promise);
 
+  void send_ton_wallet_transaction(const string &data_normal, const string &data_gasless,
+                                   Promise<td_api::object_ptr<td_api::tonWalletTransferResult>> &&promise);
+
   void delete_ton_wallet(const string &password, Promise<Unit> &&promise);
 
   void replace_ton_wallet(const string &password, const string &anchor_public_key,
@@ -101,6 +106,14 @@ class TonWalletManager final : public Actor {
   void set_ton_wallet_card_stickers(vector<td_api::object_ptr<td_api::inputTonWalletCardSticker>> &&stickers,
                                     const string &background_nft_address,
                                     Promise<td_api::object_ptr<td_api::tonWalletCard>> &&promise);
+
+  void get_ton_wallet_staking_info(Promise<td_api::object_ptr<td_api::tonWalletStakingInfo>> &&promise);
+
+  void get_ton_wallet_stake_transaction(int64 amount, bool stake_all,
+                                        Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise);
+
+  void get_ton_wallet_unstake_transaction(int64 amount, bool withdraw_all,
+                                          Promise<td_api::object_ptr<td_api::tonWalletStakingTransaction>> &&promise);
 
   void get_ton_connect_sessions(Promise<td_api::object_ptr<td_api::tonConnectSessions>> &&promise);
 
@@ -174,6 +187,7 @@ class TonWalletManager final : public Actor {
   class CreateOnRampSessionQuery;
 
   static constexpr size_t MAX_MNEMONIC_BACKUP_SIZE = 215u;
+  static constexpr Slice SECRET_PHRASE_PART_PREFIX{"\x08\xdd\x90\x8b\xd7"};
 
   class WalletState {
     bool is_being_created_ = false;
@@ -308,7 +322,7 @@ class TonWalletManager final : public Actor {
 
   static Result<BufferSlice> encrypt_secret_phrase_part(Slice data, tde2e_api::PublicKeyId dc_public_key_id);
 
-  static Result<string> descrypt_secret_phrase_part(Slice data, tde2e_api::PrivateKeyId private_key_id);
+  static Result<string> decrypt_secret_phrase_part(Slice data, tde2e_api::PrivateKeyId private_key_id);
 
   void on_get_ton_wallet_secret_phrase_part(
       Result<telegram_api::object_ptr<telegram_api::wallet_encryptedSecretPhrasePart>> r_part, uint64 query_id,

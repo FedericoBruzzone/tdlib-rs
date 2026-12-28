@@ -52,6 +52,10 @@ void RichMessage::parse(ParserT &parser) {
   PARSE_FLAG(has_media);
   END_PARSE_FLAGS();
   td::parse(blocks_, parser);
+  if (parser.get_error() != nullptr) {
+    // blocks of unknown type are parsed as nullptr
+    return;
+  }
   remove_empty_media_page_blocks(blocks_);
   if (has_input_type) {
     td::parse(input_type_, parser);
@@ -61,6 +65,13 @@ void RichMessage::parse(ParserT &parser) {
   }
   if (has_media) {
     td::parse(media_, parser);
+    if (input_type_ == InputType::None) {
+      auto block_media = get_page_blocks_rich_message_media(blocks_);
+      if (block_media.size() != media_.size()) {
+        // some media blocks were removed by remove_empty_media_page_blocks, so stored media no longer match the blocks
+        media_ = std::move(block_media);
+      }
+    }
   } else {
     media_ = get_page_blocks_rich_message_media(blocks_);
   }

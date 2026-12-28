@@ -528,18 +528,27 @@ Status rename(CSlice from, CSlice to) {
 }
 
 Result<string> realpath(CSlice slice, bool ignore_access_denied) {
-  wchar_t buf[MAX_PATH + 1];
   TRY_RESULT(wslice, to_wstring(slice));
-  auto status = GetFullPathNameW(wslice.c_str(), MAX_PATH, buf, nullptr);
+  wchar_t buf[MAX_PATH + 1];
+  std::wstring long_buf;
+  wchar_t *full_path = buf;
+  DWORD max_size = MAX_PATH + 1;
+  auto size = GetFullPathNameW(wslice.c_str(), max_size, full_path, nullptr);
+  while (size >= max_size) {
+    max_size = size + 1;
+    long_buf.resize(max_size);
+    full_path = &long_buf[0];
+    size = GetFullPathNameW(wslice.c_str(), max_size, full_path, nullptr);
+  }
   string res;
-  if (status == 0) {
-    if (ignore_access_denied && errno == ERROR_ACCESS_DENIED) {
+  if (size == 0) {
+    if (ignore_access_denied && GetLastError() == ERROR_ACCESS_DENIED) {
       res = slice.str();
     } else {
       return OS_ERROR(PSLICE() << "GetFullPathNameW failed for \"" << slice << '"');
     }
   } else {
-    TRY_RESULT_ASSIGN(res, from_wstring(buf));
+    TRY_RESULT_ASSIGN(res, from_wstring(full_path, size));
   }
   if (res.empty()) {
     return Status::Error("Empty path");
@@ -591,12 +600,19 @@ Status unlink(CSlice path) {
 CSlice get_temporary_dir() {
   static bool is_inited = [] {
     if (temporary_dir.empty()) {
-      wchar_t buf[MAX_PATH + 1];
-      if (GetTempPathW(MAX_PATH, buf) == 0) {
+      std::wstring buf;
+      DWORD size = MAX_PATH;
+      DWORD max_size;
+      do {
+        max_size = size + 1;
+        buf.resize(max_size);
+        size = GetTempPathW(max_size, &buf[0]);
+      } while (size >= max_size);
+      if (size == 0) {
         auto error = OS_ERROR("GetTempPathW failed");
         LOG(FATAL) << error;
       }
-      auto rs = from_wstring(buf);
+      auto rs = from_wstring(buf.c_str(), size);
       LOG_IF(FATAL, rs.is_error()) << "GetTempPathW failed: " << rs.error();
       temporary_dir = rs.move_as_ok();
     }

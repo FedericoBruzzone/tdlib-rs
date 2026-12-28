@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.10 FATAL_ERROR)
 
-project(TDLib VERSION 1.8.69 LANGUAGES CXX C)
+project(TDLib VERSION 1.8.73 LANGUAGES CXX C)
 
 if (NOT DEFINED CMAKE_MODULE_PATH)
   set(CMAKE_MODULE_PATH "")
@@ -81,15 +81,17 @@ if (EMSCRIPTEN)
   set(ZLIB_LIBRARIES)
   set(ZLIB_INCLUDE_DIR)
 
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -s ALLOW_MEMORY_GROWTH=1 -s MEMFS_APPEND_TO_TYPED_ARRAYS=1 -s USE_ZLIB=1 -s MODULARIZE=1 \
-    -s EXPORT_NAME=\"'createTdwebModule'\" -s WEBSOCKET_URL=\"'wss:#'\" -s EXPORTED_RUNTIME_METHODS=\"['FS','cwrap']\" -lidbfs.js -lworkerfs.js")
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -s ALLOW_MEMORY_GROWTH=1 -s MEMFS_APPEND_TO_TYPED_ARRAYS=1 -s USE_ZLIB=1 -s MODULARIZE=1 \
-    -s EXPORT_NAME=\"'createTdwebModule'\" -s WEBSOCKET_URL=\"'wss:#'\" -s EXPORTED_RUNTIME_METHODS=\"['FS','cwrap']\" -lidbfs.js -lworkerfs.js")
-  set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -s DEMANGLE_SUPPORT=1 -s ASSERTIONS=1")
-  set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -s DEMANGLE_SUPPORT=1 -s ASSERTIONS=1")
+  set(TD_EMSCRIPTEN_FLAGS "-s ALLOW_MEMORY_GROWTH=1 -s USE_ZLIB=1 -s MODULARIZE=1 -s EXPORT_NAME=\"'createTdwebModule'\" \
+    -s WEBSOCKET_URL=\"'wss:#'\" -s EXPORTED_RUNTIME_METHODS=\"['FS','IDBFS','WORKERFS','cwrap']\" -lidbfs.js -lworkerfs.js")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TD_EMSCRIPTEN_FLAGS}")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${TD_EMSCRIPTEN_FLAGS}")
+  set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -s ASSERTIONS=1")
+  set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -s ASSERTIONS=1")
+  set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -Oz")
+  set(CMAKE_C_FLAGS_MINSIZEREL "${CMAKE_C_FLAGS_MINSIZEREL} -Oz")
 
   set(TD_EMSCRIPTEN td_wasm)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -s WASM=1 --post-js ${CMAKE_CURRENT_SOURCE_DIR}/post.js")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -s WASM=1")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -s WASM=1")
 endif()
 
@@ -140,8 +142,11 @@ if (CLANG OR GCC)
   endif()
 endif()
 
-include(GetGitRevisionDescription)
-get_git_head_revision(TD_GIT_REFSPEC TD_GIT_COMMIT_HASH)
+set(TD_GIT_COMMIT_HASH "" CACHE STRING "If set and not empty, override Git commit hash with the provided string.")
+if (NOT TD_GIT_COMMIT_HASH)
+  include(GetGitRevisionDescription)
+  get_git_head_revision(TD_GIT_REFSPEC TD_GIT_COMMIT_HASH)
+endif()
 message(STATUS "Git state: ${TD_GIT_COMMIT_HASH}")
 
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/td/telegram/GitCommitHash.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/td/telegram/GitCommitHash.cpp" @ONLY)
@@ -345,6 +350,7 @@ set(TDLIB_SOURCE_PART1
   td/telegram/ActiveStoryState.cpp
   td/telegram/AffiliateType.cpp
   td/telegram/AgeVerificationParameters.cpp
+  td/telegram/AiComposeStyle.cpp
   td/telegram/AiComposeTone.cpp
   td/telegram/AiComposeToneExample.cpp
   td/telegram/AlarmManager.cpp
@@ -367,6 +373,7 @@ set(TDLIB_SOURCE_PART1
   td/telegram/BotCommandScope.cpp
   td/telegram/BotInfoManager.cpp
   td/telegram/BotMenuButton.cpp
+  td/telegram/BotProfileWidget.cpp
   td/telegram/BotQueries.cpp
   td/telegram/BotRecommendationManager.cpp
   td/telegram/BotVerification.cpp
@@ -502,6 +509,7 @@ set(TDLIB_SOURCE_PART1
   td/telegram/LanguagePackManager.cpp
   td/telegram/LinkManager.cpp
   td/telegram/Location.cpp
+  td/telegram/logevent/LogEvent.cpp
   td/telegram/logevent/LogEventHelper.cpp
   td/telegram/Logging.cpp
   td/telegram/MediaArea.cpp
@@ -563,6 +571,9 @@ set(TDLIB_SOURCE_PART2
   td/telegram/net/SessionProxy.cpp
   td/telegram/net/WebProxyManager.cpp
   td/telegram/NewPasswordState.cpp
+  td/telegram/NewsFeedAction.cpp
+  td/telegram/NewsFeedManager.cpp
+  td/telegram/NewsFeedSettings.cpp
   td/telegram/NotificationGroupInfo.cpp
   td/telegram/NotificationGroupType.cpp
   td/telegram/NotificationManager.cpp
@@ -632,6 +643,8 @@ set(TDLIB_SOURCE_PART2
   td/telegram/SentEmailCode.cpp
   td/telegram/SequenceDispatcher.cpp
   td/telegram/SharedDialog.cpp
+  td/telegram/SimBindingManager.cpp
+  td/telegram/SimBindingState.cpp
   td/telegram/SpecialStickerSetType.cpp
   td/telegram/SponsoredMessageManager.cpp
   td/telegram/StarAmount.cpp
@@ -721,6 +734,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/WebPageBlock.cpp
   td/telegram/WebPagesManager.cpp
   td/telegram/WelcomeMessageManager.cpp
+  td/telegram/WidgetManager.cpp
 
   td/telegram/AccentColorId.h
   td/telegram/AccessRights.h
@@ -729,6 +743,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/AffectedHistory.h
   td/telegram/AffiliateType.h
   td/telegram/AgeVerificationParameters.h
+  td/telegram/AiComposeStyle.h
   td/telegram/AiComposeTone.h
   td/telegram/AiComposeToneExample.h
   td/telegram/AlarmManager.h
@@ -755,6 +770,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/BotCommandScope.h
   td/telegram/BotInfoManager.h
   td/telegram/BotMenuButton.h
+  td/telegram/BotProfileWidget.h
   td/telegram/BotQueries.h
   td/telegram/BotRecommendationManager.h
   td/telegram/BusinessAwayMessage.h
@@ -992,6 +1008,9 @@ set(TDLIB_SOURCE_PART2
   td/telegram/net/TempAuthKeyWatchdog.h
   td/telegram/net/WebProxyManager.h
   td/telegram/NewPasswordState.h
+  td/telegram/NewsFeedAction.h
+  td/telegram/NewsFeedManager.h
+  td/telegram/NewsFeedSettings.h
   td/telegram/Notification.h
   td/telegram/NotificationGroupFromDatabase.h
   td/telegram/NotificationGroupId.h
@@ -1084,6 +1103,8 @@ set(TDLIB_SOURCE_PART2
   td/telegram/ServerMessageId.h
   td/telegram/SetWithPosition.h
   td/telegram/SharedDialog.h
+  td/telegram/SimBindingManager.h
+  td/telegram/SimBindingState.h
   td/telegram/SpecialStickerSetType.h
   td/telegram/SponsoredMessageManager.h
   td/telegram/StarAmount.h
@@ -1184,8 +1205,10 @@ set(TDLIB_SOURCE_PART2
   td/telegram/WebPageId.h
   td/telegram/WebPagesManager.h
   td/telegram/WelcomeMessageManager.h
+  td/telegram/WidgetManager.h
 
   td/telegram/AgeVerificationParameters.hpp
+  td/telegram/AiComposeStyle.hpp
   td/telegram/AiComposeTone.hpp
   td/telegram/AiComposeToneExample.hpp
   td/telegram/AnimationsManager.hpp
@@ -1194,6 +1217,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/BackgroundInfo.hpp
   td/telegram/BackgroundType.hpp
   td/telegram/Birthdate.hpp
+  td/telegram/BotProfileWidget.hpp
   td/telegram/BotVerification.hpp
   td/telegram/BotVerifierSettings.hpp
   td/telegram/BusinessAwayMessage.hpp
@@ -1251,6 +1275,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/MessageReplyInfo.hpp
   td/telegram/MessageTopic.hpp
   td/telegram/MinChannel.hpp
+  td/telegram/NewsFeedSettings.hpp
   td/telegram/NotificationGroupInfo.hpp
   td/telegram/OrderInfo.hpp
   td/telegram/PaidReactionType.hpp
@@ -1281,6 +1306,7 @@ set(TDLIB_SOURCE_PART2
   td/telegram/SecureValue.hpp
   td/telegram/SendCodeHelper.hpp
   td/telegram/SharedDialog.hpp
+  td/telegram/SimBindingState.hpp
   td/telegram/StarAmount.hpp
   td/telegram/StarGift.hpp
   td/telegram/StarGiftAttribute.hpp

@@ -20,6 +20,7 @@
 
 #include "td/actor/actor.h"
 
+#include "td/utils/as.h"
 #include "td/utils/format.h"
 #include "td/utils/logging.h"
 #include "td/utils/misc.h"
@@ -32,8 +33,11 @@
 namespace td {
 
 Status drop_file_db(SqliteDb &db, int32 version) {
-  LOG(WARNING) << "Drop file_db " << tag("version", version) << tag("current_db_version", current_db_version());
-  TRY_STATUS(SqliteKeyValue::drop(db, "files"));
+  TRY_RESULT(has_table, db.has_table("files"));
+  if (has_table) {
+    LOG(WARNING) << "Drop file_db " << tag("version", version) << tag("current_db_version", current_db_version());
+    TRY_STATUS(SqliteKeyValue::drop(db, "files"));
+  }
   return Status::OK();
 }
 
@@ -224,7 +228,10 @@ class FileDb final : public FileDbInterface {
     //            << tag("remote_key", format::as_hex_dump<4>(Slice(remote_key)))
     //            << tag("local_key", format::as_hex_dump<4>(Slice(local_key)))
     //            << tag("generate_key", format::as_hex_dump<4>(Slice(generate_key)));
-    send_closure(file_db_actor_, &FileDbActor::store_file_data, file_db_id, serialize(file_data), remote_key, local_key,
+    auto value = serialize(file_data);
+    value.resize(value.size() + sizeof(uint32));
+    add_log_event_checksum(value);
+    send_closure(file_db_actor_, &FileDbActor::store_file_data, file_db_id, std::move(value), remote_key, local_key,
                  generate_key);
   }
 
@@ -250,8 +257,9 @@ class FileDb final : public FileDbInterface {
     int attempt_count = 0;
     while (true) {
       if (attempt_count > 100) {
-        LOG(FATAL) << "Cycle in file database? max_file_db_id=" << max_file_db_id << " key=" << key
+        LOG(ERROR) << "Cycle in file database? max_file_db_id=" << max_file_db_id << " key=" << key
                    << " links=" << file_db_ids;
+        return Status::Error("Cycle in file database");
       }
       attempt_count++;
 
@@ -262,6 +270,9 @@ class FileDb final : public FileDbInterface {
         file_db_ids.push_back(file_db_id);
 
         file_db_id = FileDbId(to_integer<uint64>(data_slice.substr(2)));
+        if (!file_db_id.is_valid()) {
+          return Status::Error("Invalid file reference in the database");
+        }
       } else {
         break;
       }
@@ -272,15 +283,8 @@ class FileDb final : public FileDbInterface {
     // LOG(DEBUG) << "By ID " << file_db_id.get() << " found data " << format::as_hex_dump<4>(Slice(data_str));
     // LOG(INFO) << attempt_count;
 
-    log_event::WithVersion<TlParser> parser(data_str);
-    parser.set_version(static_cast<int32>(Version::Initial));
     FileData data;
-    data.parse(parser, true);
-    parser.fetch_end();
-    auto status = parser.get_status();
-    if (status.is_error()) {
-      return std::move(status);
-    }
+    TRY_STATUS(parse_file_data(data, data_str, true));
     return std::move(data);
   }
 
@@ -290,9 +294,31 @@ class FileDb final : public FileDbInterface {
     if (file_db_id_str.empty()) {
       return Status::Error("There is no such key in the database");
     }
-    return FileDbId(to_integer<uint64>(file_db_id_str));
+    FileDbId file_db_id(to_integer<uint64>(file_db_id_str));
+    if (!file_db_id.is_valid()) {
+      return Status::Error("Invalid file identifier in the database");
+    }
+    return file_db_id;
   }
 };
+
+Status parse_file_data(FileData &file_data, Slice value, bool register_file_sources) {
+  string data_str;
+  if (has_log_event_checksum(value)) {
+    if (!is_log_event_checksum_valid(value)) {
+      return Status::Error("Database value checksum mismatch");
+    }
+    data_str = value.substr(0, value.size() - sizeof(uint32)).str();
+    as<int32>(&data_str[0]) = as<int32>(&data_str[0]) & ~log_event::LOG_EVENT_CHECKSUM_FLAG;
+    value = data_str;
+  }
+
+  log_event::WithVersion<TlParser> parser(value);
+  parser.set_version(static_cast<int32>(Version::Initial));
+  file_data.parse(parser, register_file_sources);
+  parser.fetch_end();
+  return parser.get_status();
+}
 
 std::shared_ptr<FileDbInterface> create_file_db(std::shared_ptr<SqliteConnectionSafe> connection, int scheduler_id) {
   auto kv = std::make_shared<SqliteKeyValueSafe>("files", std::move(connection));

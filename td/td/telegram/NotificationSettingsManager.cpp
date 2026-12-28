@@ -11,6 +11,7 @@
 #include "td/telegram/AudiosManager.hpp"
 #include "td/telegram/AuthManager.h"
 #include "td/telegram/ChatManager.h"
+#include "td/telegram/CommunityManager.h"
 #include "td/telegram/DialogManager.h"
 #include "td/telegram/Document.h"
 #include "td/telegram/DocumentsManager.h"
@@ -42,7 +43,6 @@
 #include "td/utils/buffer.h"
 #include "td/utils/logging.h"
 #include "td/utils/MimeType.h"
-#include "td/utils/misc.h"
 #include "td/utils/PathView.h"
 #include "td/utils/Random.h"
 #include "td/utils/tl_helpers.h"
@@ -586,21 +586,15 @@ class NotificationSettingsManager::RingtoneListLogEvent {
   void store(StorerT &storer) const {
     td::store(hash_, storer);
     AudiosManager *audios_manager = storer.context()->td().get_actor_unsafe()->audios_manager_.get();
-    td::store(narrow_cast<int32>(ringtone_file_ids_.size()), storer);
-    for (auto ringtone_file_id : ringtone_file_ids_) {
-      audios_manager->store_audio(ringtone_file_id, storer);
-    }
+    td::store(ringtone_file_ids_, storer,
+              [&](FileId ringtone_file_id) { audios_manager->store_audio(ringtone_file_id, storer); });
   }
 
   template <class ParserT>
   void parse(ParserT &parser) {
     td::parse(hash_, parser);
     AudiosManager *audios_manager = parser.context()->td().get_actor_unsafe()->audios_manager_.get();
-    int32 size = parser.fetch_int();
-    ringtone_file_ids_.resize(size);
-    for (auto &ringtone_file_id : ringtone_file_ids_) {
-      ringtone_file_id = audios_manager->parse_audio(parser);
-    }
+    td::parse(ringtone_file_ids_, parser, [&] { return audios_manager->parse_audio(parser); });
   }
 };
 
@@ -684,40 +678,117 @@ void NotificationSettingsManager::timeout_expired() {
   reload_saved_ringtones(Promise<Unit>());
 }
 
-int32 NotificationSettingsManager::get_scope_mute_until(NotificationSettingsScope scope) const {
+NotificationSettingsScope NotificationSettingsManager::get_dialog_notification_setting_scope(DialogId dialog_id) const {
+  switch (dialog_id.get_type()) {
+    case DialogType::User:
+    case DialogType::SecretChat:
+      return NotificationSettingsScope::Private;
+    case DialogType::Chat:
+      return NotificationSettingsScope::Group;
+    case DialogType::Channel:
+      return td_->dialog_manager_->is_broadcast_channel(dialog_id) ? NotificationSettingsScope::Channel
+                                                                   : NotificationSettingsScope::Group;
+    case DialogType::None:
+    default:
+      UNREACHABLE();
+      return NotificationSettingsScope::Private;
+  }
+}
+
+const DialogNotificationSettings *NotificationSettingsManager::get_dialog_community_notification_settings(
+    DialogId dialog_id) const {
+  auto community_id = td_->dialog_manager_->get_dialog_linked_community_id(dialog_id);
+  if (!community_id.is_valid()) {
+    return nullptr;
+  }
+  return td_->community_manager_->get_community_notification_settings(community_id);
+}
+
+int32 NotificationSettingsManager::get_dialog_default_mute_until(DialogId dialog_id) const {
+  return get_dialog_default_mute_until(dialog_id, get_dialog_community_notification_settings(dialog_id));
+}
+
+int32 NotificationSettingsManager::get_dialog_default_mute_until(
+    DialogId dialog_id, const DialogNotificationSettings *community_settings) const {
+  if (community_settings != nullptr && !community_settings->use_default_mute_until) {
+    return community_settings->mute_until;
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
   return get_scope_notification_settings(scope)->mute_until;
 }
 
-std::pair<bool, bool> NotificationSettingsManager::get_scope_mute_stories(NotificationSettingsScope scope) const {
+bool NotificationSettingsManager::get_dialog_default_disable_pinned_message_notifications(DialogId dialog_id) const {
+  return get_dialog_default_disable_pinned_message_notifications(dialog_id,
+                                                                 get_dialog_community_notification_settings(dialog_id));
+}
+
+bool NotificationSettingsManager::get_dialog_default_disable_pinned_message_notifications(
+    DialogId dialog_id, const DialogNotificationSettings *community_settings) const {
+  if (community_settings != nullptr && !community_settings->use_default_disable_pinned_message_notifications) {
+    return community_settings->disable_pinned_message_notifications;
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
+  return get_scope_notification_settings(scope)->disable_pinned_message_notifications;
+}
+
+bool NotificationSettingsManager::get_dialog_default_disable_mention_notifications(DialogId dialog_id) const {
+  return get_dialog_default_disable_mention_notifications(dialog_id,
+                                                          get_dialog_community_notification_settings(dialog_id));
+}
+
+bool NotificationSettingsManager::get_dialog_default_disable_mention_notifications(
+    DialogId dialog_id, const DialogNotificationSettings *community_settings) const {
+  if (community_settings != nullptr && !community_settings->use_default_disable_mention_notifications) {
+    return community_settings->disable_mention_notifications;
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
+  return get_scope_notification_settings(scope)->disable_mention_notifications;
+}
+
+bool NotificationSettingsManager::get_dialog_default_show_preview(DialogId dialog_id) const {
+  auto community_settings = get_dialog_community_notification_settings(dialog_id);
+  if (community_settings != nullptr && !community_settings->use_default_show_preview) {
+    return community_settings->show_preview;
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
+  return get_scope_notification_settings(scope)->show_preview;
+}
+
+int64 NotificationSettingsManager::get_dialog_default_notification_ringtone_id(DialogId dialog_id) const {
+  auto community_settings = get_dialog_community_notification_settings(dialog_id);
+  if (community_settings != nullptr && !is_notification_sound_default(community_settings->sound)) {
+    return get_notification_sound_ringtone_id(community_settings->sound);
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
+  return get_notification_sound_ringtone_id(get_scope_notification_settings(scope)->sound);
+}
+
+std::pair<bool, bool> NotificationSettingsManager::get_dialog_default_mute_stories(DialogId dialog_id) const {
+  auto community_settings = get_dialog_community_notification_settings(dialog_id);
+  if (community_settings != nullptr && !community_settings->use_default_mute_stories) {
+    return {false, community_settings->mute_stories};
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
   auto *settings = get_scope_notification_settings(scope);
   return {settings->use_default_mute_stories, settings->mute_stories};
 }
 
-const unique_ptr<NotificationSound> &NotificationSettingsManager::get_scope_notification_sound(
-    NotificationSettingsScope scope) const {
-  return get_scope_notification_settings(scope)->sound;
+int64 NotificationSettingsManager::get_dialog_default_story_notification_ringtone_id(DialogId dialog_id) const {
+  auto community_settings = get_dialog_community_notification_settings(dialog_id);
+  if (community_settings != nullptr && !is_notification_sound_default(community_settings->story_sound)) {
+    return get_notification_sound_ringtone_id(community_settings->story_sound);
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
+  return get_notification_sound_ringtone_id(get_scope_notification_settings(scope)->story_sound);
 }
 
-const unique_ptr<NotificationSound> &NotificationSettingsManager::get_scope_story_notification_sound(
-    NotificationSettingsScope scope) const {
-  return get_scope_notification_settings(scope)->story_sound;
-}
-
-bool NotificationSettingsManager::get_scope_show_preview(NotificationSettingsScope scope) const {
-  return get_scope_notification_settings(scope)->show_preview;
-}
-
-bool NotificationSettingsManager::get_scope_hide_story_sender(NotificationSettingsScope scope) const {
+bool NotificationSettingsManager::get_dialog_default_hide_story_sender(DialogId dialog_id) const {
+  auto community_settings = get_dialog_community_notification_settings(dialog_id);
+  if (community_settings != nullptr && !community_settings->use_default_hide_story_sender) {
+    return community_settings->hide_story_sender;
+  }
+  auto scope = get_dialog_notification_setting_scope(dialog_id);
   return get_scope_notification_settings(scope)->hide_story_sender;
-}
-
-bool NotificationSettingsManager::get_scope_disable_pinned_message_notifications(
-    NotificationSettingsScope scope) const {
-  return get_scope_notification_settings(scope)->disable_pinned_message_notifications;
-}
-
-bool NotificationSettingsManager::get_scope_disable_mention_notifications(NotificationSettingsScope scope) const {
-  return get_scope_notification_settings(scope)->disable_mention_notifications;
 }
 
 tl_object_ptr<telegram_api::InputNotifyPeer> NotificationSettingsManager::get_input_notify_peer(
@@ -823,7 +894,7 @@ string NotificationSettingsManager::get_notification_settings_scope_database_key
 void NotificationSettingsManager::save_scope_notification_settings(NotificationSettingsScope scope,
                                                                    const ScopeNotificationSettings &new_settings) {
   string key = get_notification_settings_scope_database_key(scope);
-  G()->td_db()->get_binlog_pmc()->set(key, log_event_store(new_settings).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set(key, log_event_store(new_settings, false).as_slice().str());
 }
 
 void NotificationSettingsManager::on_update_scope_notify_settings(
@@ -925,13 +996,13 @@ string NotificationSettingsManager::get_reaction_notification_settings_database_
 
 void NotificationSettingsManager::save_reaction_notification_settings() const {
   string key = get_reaction_notification_settings_database_key();
-  G()->td_db()->get_binlog_pmc()->set(key, log_event_store(reaction_notification_settings_).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set(key, log_event_store(reaction_notification_settings_, false).as_slice().str());
 }
 
 void NotificationSettingsManager::schedule_scope_unmute(NotificationSettingsScope scope, int32 mute_until,
                                                         int32 unix_time) {
-  if (mute_until >= unix_time && mute_until < unix_time + 366 * 86400) {
-    scope_unmute_timeout_.set_timeout_in(static_cast<int64>(scope) + 1, mute_until - unix_time + 1);
+  if (mute_until != 0 && mute_until < unix_time + 366 * 86400) {
+    scope_unmute_timeout_.set_timeout_in(static_cast<int64>(scope) + 1, max(mute_until - unix_time + 1, 0));
   } else {
     scope_unmute_timeout_.cancel_timeout(static_cast<int64>(scope) + 1);
   }
@@ -989,9 +1060,9 @@ FileId NotificationSettingsManager::get_saved_ringtone(int64 ringtone_id, Promis
   for (auto &file_id : saved_ringtone_file_ids_) {
     auto file_view = td_->file_manager_->get_file_view(file_id);
     CHECK(!file_view.empty());
-    CHECK(file_view.get_type() == FileType::Ringtone);
     const auto *full_remote_location = file_view.get_full_remote_location();
     CHECK(full_remote_location != nullptr);
+    CHECK(full_remote_location->file_type_ == FileType::Ringtone);
     if (full_remote_location->get_id() == ringtone_id) {
       return file_view.get_main_file_id();
     }
@@ -1049,7 +1120,8 @@ void NotificationSettingsManager::add_saved_ringtone(td_api::object_ptr<td_api::
   if (file_view.size() > td_->option_manager_->get_option_integer("notification_sound_size_max")) {
     return promise.set_error(400, "Notification sound file is too big");
   }
-  auto file_type = file_view.get_type();
+  const auto *main_remote_location = file_view.get_main_remote_location();
+  auto file_type = main_remote_location != nullptr ? main_remote_location->file_type_ : file_view.get_type();
   int32 duration = 0;
   switch (file_type) {
     case FileType::Audio:
@@ -1064,12 +1136,11 @@ void NotificationSettingsManager::add_saved_ringtone(td_api::object_ptr<td_api::
   if (duration > td_->option_manager_->get_option_integer("notification_sound_duration_max")) {
     return promise.set_error(400, "Notification sound is too long");
   }
-  const auto *main_remote_location = file_view.get_main_remote_location();
   if (main_remote_location != nullptr && !file_view.is_encrypted()) {
-    CHECK(main_remote_location->is_document());
     if (main_remote_location->is_web()) {
       return promise.set_error(400, "Can't use web document as notification sound");
     }
+    CHECK(main_remote_location->is_document());
 
     FileId ringtone_file_id = file_view.get_main_file_id();
     if (file_type != FileType::Ringtone) {
@@ -1254,9 +1325,9 @@ void NotificationSettingsManager::remove_saved_ringtone(int64 ringtone_id, Promi
   for (auto &file_id : saved_ringtone_file_ids_) {
     auto file_view = td_->file_manager_->get_file_view(file_id);
     CHECK(!file_view.empty());
-    CHECK(file_view.get_type() == FileType::Ringtone);
     const auto *full_remote_location = file_view.get_full_remote_location();
     CHECK(full_remote_location != nullptr);
+    CHECK(full_remote_location->file_type_ == FileType::Ringtone);
     if (full_remote_location->get_id() == ringtone_id) {
       send_save_ringtone_query(
           file_view.get_main_file_id(), true,
@@ -1294,9 +1365,9 @@ void NotificationSettingsManager::on_remove_saved_ringtone(int64 ringtone_id, Pr
   for (auto it = saved_ringtone_file_ids_.begin(); it != saved_ringtone_file_ids_.end(); ++it) {
     auto file_view = td_->file_manager_->get_file_view(*it);
     CHECK(!file_view.empty());
-    CHECK(file_view.get_type() == FileType::Ringtone);
     const auto *full_remote_location = file_view.get_full_remote_location();
     CHECK(full_remote_location != nullptr);
+    CHECK(full_remote_location->file_type_ == FileType::Ringtone);
     if (full_remote_location->get_id() == ringtone_id) {
       saved_ringtone_file_ids_.erase(it);
       saved_ringtone_hash_ = 0;
@@ -1369,7 +1440,6 @@ void NotificationSettingsManager::reload_saved_ringtones(Promise<Unit> &&promise
   }
   reload_saved_ringtones_queries_.push_back(std::move(promise));
   if (reload_saved_ringtones_queries_.size() == 1) {
-    are_saved_ringtones_reloaded_ = true;
     auto query_promise = PromiseCreator::lambda(
         [actor_id = actor_id(this)](Result<telegram_api::object_ptr<telegram_api::account_SavedRingtones>> &&result) {
           send_closure(actor_id, &NotificationSettingsManager::on_reload_saved_ringtones, false, std::move(result));
@@ -1385,7 +1455,6 @@ void NotificationSettingsManager::repair_saved_ringtones(Promise<Unit> &&promise
 
   repair_saved_ringtones_queries_.push_back(std::move(promise));
   if (repair_saved_ringtones_queries_.size() == 1u) {
-    are_saved_ringtones_reloaded_ = true;
     auto query_promise = PromiseCreator::lambda(
         [actor_id = actor_id(this)](Result<telegram_api::object_ptr<telegram_api::account_SavedRingtones>> &&result) {
           send_closure(actor_id, &NotificationSettingsManager::on_reload_saved_ringtones, true, std::move(result));
@@ -1466,9 +1535,9 @@ NotificationSettingsManager::get_update_saved_notification_sounds_object() const
   auto ringtone_ids = transform(saved_ringtone_file_ids_, [file_manager = td_->file_manager_.get()](FileId file_id) {
     auto file_view = file_manager->get_file_view(file_id);
     CHECK(!file_view.empty());
-    CHECK(file_view.get_type() == FileType::Ringtone);
     const auto *full_remote_location = file_view.get_full_remote_location();
     CHECK(full_remote_location != nullptr);
+    CHECK(full_remote_location->file_type_ == FileType::Ringtone);
     return full_remote_location->get_id();
   });
   return td_api::make_object<td_api::updateSavedNotificationSounds>(std::move(ringtone_ids));
@@ -1481,7 +1550,7 @@ string NotificationSettingsManager::get_saved_ringtones_database_key() {
 void NotificationSettingsManager::save_saved_ringtones_to_database() const {
   RingtoneListLogEvent ringtone_list_log_event{saved_ringtone_hash_, saved_ringtone_file_ids_};
   G()->td_db()->get_binlog_pmc()->set(get_saved_ringtones_database_key(),
-                                      log_event_store(ringtone_list_log_event).as_slice().str());
+                                      log_event_store(ringtone_list_log_event, false).as_slice().str());
 }
 
 void NotificationSettingsManager::on_saved_ringtones_updated(bool from_database) {
@@ -1691,6 +1760,8 @@ void NotificationSettingsManager::get_story_notification_settings_exceptions(
 
 void NotificationSettingsManager::reset_all_notification_settings() {
   CHECK(!td_->auth_manager_->is_bot());
+
+  td_->community_manager_->reset_all_community_notification_settings();
 
   td_->messages_manager_->reset_all_dialog_notification_settings();
 

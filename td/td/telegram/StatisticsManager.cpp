@@ -12,6 +12,7 @@
 #include "td/telegram/Global.h"
 #include "td/telegram/MessageId.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/PasswordManager.h"
 #include "td/telegram/ServerMessageId.h"
 #include "td/telegram/StarManager.h"
@@ -822,6 +823,7 @@ void StatisticsManager::get_dialog_revenue_transactions(
     Promise<td_api::object_ptr<td_api::chatRevenueTransactions>> &&promise) {
   TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
                                                                         "get_dialog_revenue_transactions"));
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   td_->create_handler<GetTonRevenueTransactionsQuery>(std::move(promise))->send(dialog_id, offset, limit);
 }
 
@@ -919,9 +921,7 @@ void StatisticsManager::send_load_async_graph_query(DcId dc_id, string token, in
 
 void StatisticsManager::get_message_public_forwards(MessageFullId message_full_id, string offset, int32 limit,
                                                     Promise<td_api::object_ptr<td_api::publicForwards>> &&promise) {
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
 
   auto dc_id_promise = PromiseCreator::lambda([actor_id = actor_id(this), message_full_id, offset = std::move(offset),
                                                limit, promise = std::move(promise)](Result<DcId> r_dc_id) mutable {
@@ -954,9 +954,7 @@ void StatisticsManager::send_get_message_public_forwards_query(
 
 void StatisticsManager::get_story_public_forwards(StoryFullId story_full_id, string offset, int32 limit,
                                                   Promise<td_api::object_ptr<td_api::publicForwards>> &&promise) {
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   auto dialog_id = story_full_id.get_dialog_id();
   if (dialog_id.get_type() == DialogType::User) {
     if (dialog_id != td_->dialog_manager_->get_my_dialog_id()) {
@@ -1025,10 +1023,12 @@ void StatisticsManager::on_get_public_forwards(
         auto forward = telegram_api::move_object_as<telegram_api::publicForwardStory>(forward_ptr);
         auto dialog_id = DialogId(forward->peer_);
         auto story_id = td_->story_manager_->on_get_story(dialog_id, std::move(forward->story_));
-        if (story_id.is_valid() && td_->story_manager_->have_story({dialog_id, story_id})) {
-          result.push_back(td_api::make_object<td_api::publicForwardStory>(
-              td_->story_manager_->get_story_object({dialog_id, story_id})));
-          CHECK(result.back() != nullptr);
+        td_api::object_ptr<td_api::story> story_object;
+        if (story_id.is_valid()) {
+          story_object = td_->story_manager_->get_story_object({dialog_id, story_id});
+        }
+        if (story_object != nullptr) {
+          result.push_back(td_api::make_object<td_api::publicForwardStory>(std::move(story_object)));
         } else {
           total_count--;
         }
@@ -1039,7 +1039,7 @@ void StatisticsManager::on_get_public_forwards(
     }
   }
   if (total_count < static_cast<int32>(result.size())) {
-    LOG(ERROR) << "Receive " << result.size() << " valid story sorwards out of " << total_count;
+    LOG(ERROR) << "Receive " << result.size() << " valid story forwards out of " << total_count;
     total_count = static_cast<int32>(result.size());
   }
   promise.set_value(

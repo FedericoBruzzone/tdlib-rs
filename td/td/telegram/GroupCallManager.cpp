@@ -836,7 +836,6 @@ class JoinGroupCallQuery final : public Td::ResultHandler {
 class JoinVideoChatQuery final : public Td::ResultHandler {
   Promise<Unit> promise_;
   InputGroupCallId input_group_call_id_;
-  DialogId as_dialog_id_;
   uint64 generation_ = 0;
 
  public:
@@ -846,7 +845,6 @@ class JoinVideoChatQuery final : public Td::ResultHandler {
   NetQueryRef send(InputGroupCallId input_group_call_id, DialogId as_dialog_id,
                    const GroupCallJoinParameters &parameters, const string &invite_hash, uint64 generation) {
     input_group_call_id_ = input_group_call_id;
-    as_dialog_id_ = as_dialog_id;
     generation_ = generation;
 
     telegram_api::object_ptr<telegram_api::InputPeer> join_as_input_peer;
@@ -932,7 +930,7 @@ class LeaveGroupCallPresentationQuery final : public Td::ResultHandler {
   }
 
   void on_result(BufferSlice packet) final {
-    auto result_ptr = fetch_result<telegram_api::phone_editGroupCallTitle>(packet);
+    auto result_ptr = fetch_result<telegram_api::phone_leaveGroupCallPresentation>(packet);
     if (result_ptr.is_error()) {
       return on_error(result_ptr.move_as_error());
     }
@@ -1069,32 +1067,30 @@ class SendGroupCallMessageQuery final : public Td::ResultHandler {
   int32 message_id_;
   DialogId as_dialog_id_;
   int64 paid_message_star_count_;
-  bool is_live_story_;
 
  public:
   explicit SendGroupCallMessageQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
   }
 
   void send(InputGroupCallId input_group_call_id, int32 message_id, const FormattedText &text, DialogId as_dialog_id,
-            int64 paid_message_star_count, bool is_live_story) {
+            int64 paid_message_star_count) {
     input_group_call_id_ = input_group_call_id;
     message_id_ = message_id;
     as_dialog_id_ = as_dialog_id;
     paid_message_star_count_ = paid_message_star_count;
-    is_live_story_ = is_live_story;
     int32 flags = 0;
+    if (paid_message_star_count > 0) {
+      if (!text.is_empty()) {
+        td_->star_manager_->add_pending_owned_star_count(-paid_message_star_count, false);
+      }
+      flags |= telegram_api::phone_sendGroupCallMessage::ALLOW_PAID_STARS_MASK;
+    }
     telegram_api::object_ptr<telegram_api::InputPeer> send_as_input_peer;
     if (as_dialog_id != DialogId()) {
       send_as_input_peer = td_->dialog_manager_->get_input_peer(as_dialog_id, AccessRights::Read);
       if (send_as_input_peer == nullptr) {
         return on_error(Status::Error(400, "Can't access sender chat"));
       }
-    }
-    if (paid_message_star_count > 0) {
-      if (!text.is_empty()) {
-        td_->star_manager_->add_pending_owned_star_count(-paid_message_star_count, false);
-      }
-      flags |= telegram_api::phone_sendGroupCallMessage::ALLOW_PAID_STARS_MASK;
     }
     send_query(G()->net_query_creator().create(
         telegram_api::phone_sendGroupCallMessage(
@@ -1110,8 +1106,6 @@ class SendGroupCallMessageQuery final : public Td::ResultHandler {
       return on_error(result_ptr.move_as_error());
     }
 
-    td_->star_manager_->add_pending_owned_star_count(paid_message_star_count_, true);
-
     auto ptr = result_ptr.move_as_ok();
     LOG(INFO) << "Receive result for SendGroupCallMessageQuery: " << to_string(ptr);
     td_->updates_manager_->process_updates_users_and_chats(ptr.get());
@@ -1121,6 +1115,8 @@ class SendGroupCallMessageQuery final : public Td::ResultHandler {
                  << " messages";
       return on_error(Status::Error(500, "Receive invalid response"));
     }
+
+    td_->star_manager_->add_pending_owned_star_count(paid_message_star_count_, true);
     td_->group_call_manager_->on_group_call_message_sent(input_group_call_id_, message_id_,
                                                          std::move(group_call_messages[0]->message_));
     promise_.set_value(Unit());
@@ -1475,7 +1471,7 @@ class EditGroupCallParticipantQuery final : public Td::ResultHandler {
   explicit EditGroupCallParticipantQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
   }
 
-  void send(InputGroupCallId input_group_call_id, DialogId dialog_id, bool set_is_mited, bool is_muted,
+  void send(InputGroupCallId input_group_call_id, DialogId dialog_id, bool set_is_muted, bool is_muted,
             int32 volume_level, bool set_raise_hand, bool raise_hand, bool set_video_is_stopped, bool video_is_stopped,
             bool set_video_is_paused, bool video_is_paused, bool set_presentation_is_paused,
             bool presentation_is_paused) {
@@ -1489,7 +1485,7 @@ class EditGroupCallParticipantQuery final : public Td::ResultHandler {
       flags |= telegram_api::phone_editGroupCallParticipant::RAISE_HAND_MASK;
     } else if (volume_level) {
       flags |= telegram_api::phone_editGroupCallParticipant::VOLUME_MASK;
-    } else if (set_is_mited) {
+    } else if (set_is_muted) {
       flags |= telegram_api::phone_editGroupCallParticipant::MUTED_MASK;
     } else if (set_video_is_stopped) {
       flags |= telegram_api::phone_editGroupCallParticipant::VIDEO_STOPPED_MASK;
@@ -1781,7 +1777,6 @@ class GroupCallManager::GroupCallMessages {
       auto real_server_id = delete_message(message_id).first;
       CHECK(real_server_id == server_id);
       deleted_message_ids.push_back(message_id);
-      return deleted_message_ids;
     }
     return deleted_message_ids;
   }
@@ -2301,8 +2296,13 @@ GroupCallManager::GroupCall *GroupCallManager::add_group_call(InputGroupCallId i
   if (!group_call->dialog_id.is_valid()) {
     group_call->dialog_id = dialog_id;
   }
-  if (is_live_story) {
+  if (is_live_story && !group_call->is_conference) {
+    // a conference call can't become a live story
     group_call->is_live_story = is_live_story;
+    if (group_call->is_inited && !group_call->message_sender_dialog_id.is_valid()) {
+      // messages in live stories always have a sender; use the same default as in update_group_call
+      group_call->message_sender_dialog_id = td_->dialog_manager_->get_my_dialog_id();
+    }
   }
   return group_call.get();
 }
@@ -2733,18 +2733,15 @@ void GroupCallManager::on_create_group_call(int32 random_id,
                                    data.public_key_id_, r_updates.move_as_ok(), std::move(promise));
 }
 
-void GroupCallManager::on_get_group_call_join_payload(InputGroupCallId input_group_call_id, string &&payload) {
-  if (payload.empty()) {
+void GroupCallManager::on_get_group_call_join_payload(InputGroupCallId input_group_call_id,
+                                                      Result<string> &&r_payload) {
+  if (r_payload.is_ok() && r_payload.ok().empty()) {
     LOG(ERROR) << "Receive empty join payload";
-    return;
+    r_payload = Status::Error(500, "Receive empty join payload");
   }
-  auto &join_payload = group_call_join_payloads_[input_group_call_id];
-  if (!join_payload.empty()) {
-    LOG(ERROR) << "Receive multiple join payloads";
-    return;
-  }
-  join_payload = std::move(payload);
-  LOG(INFO) << "Save join payload for " << input_group_call_id;
+  // the result of the last join request replaces a result that was not used
+  group_call_join_payloads_[input_group_call_id] = std::move(r_payload);
+  LOG(INFO) << "Save join result for " << input_group_call_id;
 }
 
 void GroupCallManager::on_create_group_call_finished(InputGroupCallId input_group_call_id, bool is_join,
@@ -2755,11 +2752,25 @@ void GroupCallManager::on_create_group_call_finished(InputGroupCallId input_grou
   if (is_join) {
     auto it = group_call_join_payloads_.find(input_group_call_id);
     if (it == group_call_join_payloads_.end()) {
-      promise.set_error(500, "Receive no join payload");
-      return finish_join_group_call(input_group_call_id, 1, Status::Error(500, "Receive no join payload"));
+      auto request_it = pending_join_requests_.find(input_group_call_id);
+      if (request_it == pending_join_requests_.end() ||
+          request_it->second->private_key_id == tde2e_api::PrivateKeyId()) {
+        // there is no pending request or it was sent by joinVideoChat
+        return promise.set_error(500, "Receive no join payload");
+      }
+      // the error of the request is saved by on_get_group_call_join_payload, so it must be received from there
+      finish_join_group_call(input_group_call_id, 0, Status::Error(500, "Receive no join payload"));
+      send_closure(actor_id(this), &GroupCallManager::on_create_group_call_finished, input_group_call_id, is_join,
+                   std::move(promise));
+      return;
     }
-    payload = std::move(it->second);
+    auto r_payload = std::move(it->second);
     group_call_join_payloads_.erase(it);
+    if (r_payload.is_error()) {
+      // the request has already been finished
+      return promise.set_error(r_payload.move_as_error());
+    }
+    payload = r_payload.move_as_ok();
   }
 
   const auto *group_call = get_group_call(input_group_call_id);
@@ -2925,13 +2936,12 @@ void GroupCallManager::finish_check_group_call_is_joined(InputGroupCallId input_
   }
 
   if (group_call->is_conference) {
-    create_actor<SleepActor>(
-        "SyncConferenceCallParticipantsActor", 1.0,
-        PromiseCreator::lambda([actor_id = actor_id(this), input_group_call_id,
-                                blockchain_participant_ids = group_call->blockchain_participant_ids](Unit) mutable {
-          send_closure(actor_id, &GroupCallManager::sync_conference_call_participants, input_group_call_id,
-                       std::move(blockchain_participant_ids));
-        }))
+    create_actor<SleepActor>("SyncConferenceCallParticipantsActor", 1.0,
+                             [actor_id = actor_id(this), input_group_call_id,
+                              blockchain_participant_ids = group_call->blockchain_participant_ids]() mutable {
+                               send_closure(actor_id, &GroupCallManager::sync_conference_call_participants,
+                                            input_group_call_id, std::move(blockchain_participant_ids));
+                             })
         .release();
   }
 
@@ -3530,7 +3540,7 @@ int32 GroupCallManager::get_group_call_message_delete_in(const GroupCall *group_
       return 86400;
     }
   }
-  return static_cast<int32>(clamp(td_->option_manager_->get_option_integer("group_call_message_show_time_max", 30),
+  return static_cast<int32>(clamp(td_->option_manager_->get_option_integer("group_call_message_show_time_max"),
                                   static_cast<int64>(1), static_cast<int64>(1000000000)));
 }
 
@@ -3685,7 +3695,7 @@ void GroupCallManager::on_group_call_message_sending_failed(InputGroupCallId inp
                      group_call->group_call_id.get(), message_id,
                      td_api::make_object<td_api::error>(status.code(), status.message().str())));
   }
-  if (group_call->is_live_story && status.code() == 400 && status.message() == CSlice("SEND_AS_PEER_INVALID")) {
+  if (group_call->is_live_story && status.code() == 400 && status.message() == Slice("SEND_AS_PEER_INVALID")) {
     reload_group_call(input_group_call_id, Auto());
   }
 }
@@ -3849,7 +3859,7 @@ void GroupCallManager::on_sync_group_call_participants(InputGroupCallId input_gr
   }
 
   if (update_group_call(call->call_, DialogId(), false) != input_group_call_id) {
-    LOG(ERROR) << "Expected " << input_group_call_id << ", but received " << to_string(result.ok());
+    LOG(ERROR) << "Expected " << input_group_call_id << ", but received " << to_string(call->call_);
   }
 }
 
@@ -4027,7 +4037,7 @@ void GroupCallManager::update_group_call_participants_order(InputGroupCallId inp
     auto new_order = get_real_participant_order(my_can_self_unmute, participant, participants);
     if (new_order != participant.order) {
       participant.order = new_order;
-      send_update_group_call_participant(input_group_call_id, participant, "process_group_call_participants load");
+      send_update_group_call_participant(input_group_call_id, participant, source);
     }
   }
 
@@ -4214,10 +4224,10 @@ int32 GroupCallManager::cancel_join_group_call_request(InputGroupCallId input_gr
   }
   tde2e_api::key_destroy(it->second->private_key_id);
   tde2e_api::key_destroy(it->second->public_key_id);
-  it->second->promise.set_error(200, "Canceled");
-  auto audio_source = it->second->audio_source;
+  auto request = std::move(it->second);
   pending_join_requests_.erase(it);
-  return audio_source;
+  request->promise.set_error(200, "Canceled");
+  return request->audio_source;
 }
 
 int32 GroupCallManager::cancel_join_group_call_presentation_request(InputGroupCallId input_group_call_id) {
@@ -4230,10 +4240,10 @@ int32 GroupCallManager::cancel_join_group_call_presentation_request(InputGroupCa
   if (!it->second->query_ref.empty()) {
     cancel_query(it->second->query_ref);
   }
-  it->second->promise.set_error(200, "Canceled");
-  auto audio_source = it->second->audio_source;
+  auto request = std::move(it->second);
   pending_join_presentation_requests_.erase(it);
-  return audio_source;
+  request->promise.set_error(200, "Canceled");
+  return request->audio_source;
 }
 
 void GroupCallManager::get_group_call_streams(GroupCallId group_call_id,
@@ -4578,10 +4588,8 @@ void GroupCallManager::process_join_group_call_response(InputGroupCallId input_g
     request->public_key_id = public_key_id;
     request->promise =
         PromiseCreator::lambda([actor_id = actor_id(this), input_group_call_id](Result<string> r_payload) mutable {
-          if (r_payload.is_ok()) {
-            send_closure(actor_id, &GroupCallManager::on_get_group_call_join_payload, input_group_call_id,
-                         r_payload.move_as_ok());
-          }
+          send_closure(actor_id, &GroupCallManager::on_get_group_call_join_payload, input_group_call_id,
+                       std::move(r_payload));
         });
   }
 
@@ -5041,14 +5049,57 @@ bool GroupCallManager::on_join_group_call_response(InputGroupCallId input_group_
   if (it == pending_join_requests_.end()) {
     return false;
   }
+  CHECK(it->second != nullptr);
+
+  auto *group_call = get_group_call(input_group_call_id);
+  CHECK(group_call != nullptr);
+
+  // a conference call can be joined only with a private key and a valid blockchain,
+  // and a call joined with a private key must be a conference call
+  bool has_private_key = it->second->private_key_id != tde2e_api::PrivateKeyId();
+  auto block_it = being_joined_call_blocks_.find(input_group_call_id);
+  tde2e_api::CallId call_id{};
+  Status status;
+  if (!group_call->is_conference) {
+    if (has_private_key) {
+      status = Status::Error(400, "The group call must be joined using joinVideoChat");
+    }
+  } else if (!has_private_key) {
+    status = Status::Error(400, "The group call must be joined using joinGroupCall");
+  } else if (block_it == being_joined_call_blocks_.end() || !block_it->second.is_inited_[0] ||
+             !block_it->second.is_inited_[1]) {
+    status = Status::Error(500, "Receive no blocks");
+  } else {
+    CHECK(!block_it->second.blocks_[0].empty());
+    auto r_call_id = tde2e_api::call_create(td_->user_manager_->get_my_id().get(), it->second->private_key_id,
+                                            block_it->second.blocks_[0][0]);
+    if (r_call_id.is_error()) {
+      status = Status::Error(500, "Receive invalid blocks");
+    } else {
+      call_id = r_call_id.value();
+    }
+  }
+  if (status.is_error()) {
+    if (status.code() == 400) {
+      LOG(INFO) << "Failed to join " << input_group_call_id << ": " << status;
+    } else {
+      LOG(ERROR) << "Failed to join " << input_group_call_id << ": " << status;
+    }
+    if (block_it != being_joined_call_blocks_.end()) {
+      being_joined_call_blocks_.erase(block_it);
+    }
+    // the server has already added the user to the call
+    auto audio_source = it->second->audio_source;
+    finish_join_group_call(input_group_call_id, 0, std::move(status));
+    td_->create_handler<LeaveGroupCallQuery>(Promise<Unit>())->send(input_group_call_id, audio_source);
+    return false;
+  }
+
   auto request = std::move(it->second);
-  CHECK(request != nullptr);
   pending_join_requests_.erase(it);
 
   LOG(INFO) << "Successfully joined " << input_group_call_id;
 
-  auto *group_call = get_group_call(input_group_call_id);
-  CHECK(group_call != nullptr);
   group_call->is_joined = true;
   group_call->need_rejoin = false;
   group_call->is_being_joined = false;
@@ -5057,49 +5108,27 @@ bool GroupCallManager::on_join_group_call_response(InputGroupCallId input_group_
   group_call->audio_source = request->audio_source;
   group_call->as_dialog_id = request->as_dialog_id;
   if (group_call->is_conference) {
-    if (request->private_key_id == tde2e_api::PrivateKeyId()) {
-      LOG(ERROR) << "Have no private key in " << input_group_call_id;
-    } else {
-      group_call->private_key_id = request->private_key_id;
-      group_call->public_key_id = request->public_key_id;
-
-      auto block_it = being_joined_call_blocks_.find(input_group_call_id);
-      if (block_it != being_joined_call_blocks_.end()) {
-        auto &blocks = block_it->second;
-        if (blocks.is_inited_[0] && blocks.is_inited_[1]) {
-          CHECK(!blocks.blocks_[0].empty());
-          auto my_user_id = td_->user_manager_->get_my_id();
-          auto r_call_id = tde2e_api::call_create(my_user_id.get(), group_call->private_key_id, blocks.blocks_[0][0]);
-          if (r_call_id.is_error()) {
-            LOG(ERROR) << "Failed to create call";
-          } else {
-            group_call->call_id = r_call_id.value();
-            for (size_t i = 1; i < blocks.blocks_[0].size(); i++) {
-              tde2e_api::call_apply_block(group_call->call_id, blocks.blocks_[0][i]);
-            }
-            for (const auto &block : blocks.blocks_[1]) {
-              tde2e_api::call_receive_inbound_message(group_call->call_id, block);
-            }
-            group_call->block_next_offset[0] = blocks.next_offset_[0];
-            group_call->block_next_offset[1] = blocks.next_offset_[1];
-
-            poll_group_call_blocks_timeout_.set_timeout_in(group_call->group_call_id.get() * 2,
-                                                           GROUP_CALL_BLOCK_POLL_TIMEOUT);
-            poll_group_call_blocks_timeout_.set_timeout_in(group_call->group_call_id.get() * 2 + 1,
-                                                           GROUP_CALL_BLOCK_POLL_TIMEOUT);
-            on_call_state_updated(group_call, "on_join_group_call_response");
-            on_call_verification_state_updated(group_call);
-          }
-        } else {
-          LOG(ERROR) << "Have no blocks for a subchain in " << input_group_call_id;
-        }
-        being_joined_call_blocks_.erase(block_it);
-      } else {
-        LOG(ERROR) << "Have no blocks in " << input_group_call_id;
-      }
+    auto &blocks = block_it->second;
+    group_call->private_key_id = request->private_key_id;
+    group_call->public_key_id = request->public_key_id;
+    group_call->call_id = call_id;
+    for (size_t i = 1; i < blocks.blocks_[0].size(); i++) {
+      tde2e_api::call_apply_block(group_call->call_id, blocks.blocks_[0][i]);
     }
-  } else if (request->private_key_id != tde2e_api::PrivateKeyId()) {
-    LOG(ERROR) << "Have private key in " << input_group_call_id;
+    for (const auto &block : blocks.blocks_[1]) {
+      tde2e_api::call_receive_inbound_message(group_call->call_id, block);
+    }
+    group_call->block_next_offset[0] = blocks.next_offset_[0];
+    group_call->block_next_offset[1] = blocks.next_offset_[1];
+
+    poll_group_call_blocks_timeout_.set_timeout_in(group_call->group_call_id.get() * 2, GROUP_CALL_BLOCK_POLL_TIMEOUT);
+    poll_group_call_blocks_timeout_.set_timeout_in(group_call->group_call_id.get() * 2 + 1,
+                                                   GROUP_CALL_BLOCK_POLL_TIMEOUT);
+    on_call_state_updated(group_call, "on_join_group_call_response");
+    on_call_verification_state_updated(group_call);
+  }
+  if (block_it != being_joined_call_blocks_.end()) {
+    being_joined_call_blocks_.erase(block_it);
   }
   request->promise.set_value(std::move(json_response));
 
@@ -5130,17 +5159,19 @@ void GroupCallManager::finish_join_group_call(InputGroupCallId input_group_call_
   }
   tde2e_api::key_destroy(it->second->private_key_id);
   tde2e_api::key_destroy(it->second->public_key_id);
-  it->second->promise.set_error(std::move(error));
-  auto as_dialog_id = it->second->as_dialog_id;
+  auto request = std::move(it->second);
   pending_join_requests_.erase(it);
+  request->promise.set_error(std::move(error));
+  auto as_dialog_id = request->as_dialog_id;
 
   if (G()->close_flag()) {
     return;
   }
 
   GroupCall *group_call = get_group_call(input_group_call_id);
+  CHECK(group_call != nullptr);
   bool need_update = false;
-  if (group_call != nullptr && group_call->is_being_joined) {
+  if (group_call->is_being_joined) {
     bool old_is_joined = get_group_call_is_joined(group_call);
     group_call->is_being_joined = false;
     need_update |= old_is_joined != get_group_call_is_joined(group_call);
@@ -5148,7 +5179,6 @@ void GroupCallManager::finish_join_group_call(InputGroupCallId input_group_call_
   group_call->old_messages.clear();
   remove_recent_group_call_speaker(input_group_call_id, as_dialog_id);
   if (try_clear_group_call_participants(input_group_call_id)) {
-    CHECK(group_call != nullptr);
     need_update = true;
   }
   if (need_update && group_call->is_inited) {
@@ -5156,7 +5186,7 @@ void GroupCallManager::finish_join_group_call(InputGroupCallId input_group_call_
   }
   process_group_call_after_join_requests(input_group_call_id, "finish_join_group_call");
 
-  if (group_call != nullptr && group_call->dialog_id.is_valid()) {
+  if (group_call->dialog_id.is_valid()) {
     update_group_call_dialog(group_call, "finish_join_group_call", false);
     td_->dialog_manager_->reload_dialog_info_full(group_call->dialog_id, "finish_join_group_call");
   }
@@ -5710,7 +5740,7 @@ void GroupCallManager::toggle_group_call_are_messages_enabled(GroupCallId group_
     return;
   }
   if (!group_call->is_active || !group_call->can_be_managed || !group_call->allowed_toggle_are_messages_enabled) {
-    return promise.set_error(400, "Can't change are_messages_enabled setting");
+    return promise.set_error(400, "Can't change are_messages_allowed setting");
   }
 
   if (are_messages_enabled == get_group_call_are_messages_enabled(group_call)) {
@@ -5774,10 +5804,19 @@ void GroupCallManager::on_toggle_group_call_are_messages_enabled(InputGroupCallI
   }
 }
 
+Status GroupCallManager::check_group_call_paid_message_star_count(int64 paid_message_star_count) const {
+  if (paid_message_star_count < 0 ||
+      paid_message_star_count > td_->option_manager_->get_option_integer("paid_group_call_message_star_count_max")) {
+    return Status::Error(400, "Invalid number of Telegram Stars specified");
+  }
+  return Status::OK();
+}
+
 void GroupCallManager::set_group_call_paid_message_star_count(GroupCallId group_call_id, int64 paid_message_star_count,
                                                               Promise<Unit> &&promise) {
   TRY_STATUS_PROMISE(promise, G()->close_status());
   TRY_RESULT_PROMISE(promise, input_group_call_id, get_input_group_call_id(group_call_id));
+  TRY_STATUS_PROMISE(promise, check_group_call_paid_message_star_count(paid_message_star_count));
 
   auto *group_call = get_group_call(input_group_call_id);
   if (group_call == nullptr || !group_call->is_inited) {
@@ -5962,7 +6001,7 @@ void GroupCallManager::send_group_call_message(GroupCallId group_call_id,
     CHECK(is_reaction == message.is_empty());
     td_->create_handler<SendGroupCallMessageQuery>(std::move(promise))
         ->send(input_group_call_id, message_id, message, group_call->is_live_story ? as_dialog_id : DialogId(),
-               paid_message_star_count, group_call->is_live_story);
+               paid_message_star_count);
   }
 }
 
@@ -6075,7 +6114,7 @@ void GroupCallManager::commit_pending_group_call_reactions(GroupCallId group_cal
       GroupCallMessage(as_dialog_id, {}, star_count, get_group_call_message_is_from_admin(group_call, as_dialog_id));
   auto message_id = add_group_call_message(input_group_call_id, group_call, group_call_message, true);
   td_->create_handler<SendGroupCallMessageQuery>(std::move(promise))
-      ->send(input_group_call_id, message_id, FormattedText(), as_dialog_id, star_count, group_call->is_live_story);
+      ->send(input_group_call_id, message_id, FormattedText(), as_dialog_id, star_count);
 }
 
 void GroupCallManager::remove_pending_group_call_reactions(GroupCallId group_call_id, Promise<Unit> &&promise) {
@@ -6089,7 +6128,7 @@ void GroupCallManager::remove_pending_group_call_reactions(GroupCallId group_cal
                         if (result.is_error()) {
                           promise.set_error(result.move_as_error());
                         } else {
-                          send_closure(actor_id, &GroupCallManager::commit_pending_group_call_reactions, group_call_id,
+                          send_closure(actor_id, &GroupCallManager::remove_pending_group_call_reactions, group_call_id,
                                        std::move(promise));
                         }
                       }));
@@ -6102,7 +6141,7 @@ void GroupCallManager::remove_pending_group_call_reactions(GroupCallId group_cal
             if (result.is_error()) {
               promise.set_error(400, "GROUPCALL_JOIN_MISSING");
             } else {
-              send_closure(actor_id, &GroupCallManager::commit_pending_group_call_reactions, group_call_id,
+              send_closure(actor_id, &GroupCallManager::remove_pending_group_call_reactions, group_call_id,
                            std::move(promise));
             }
           }));
@@ -6235,12 +6274,9 @@ void GroupCallManager::delete_group_call_messages_by_sender(GroupCallId group_ca
   vector<int32> deleted_message_ids;
   group_call->messages.delete_messages_by_sender(sender_dialog_id, server_ids, deleted_message_ids);
   on_group_call_messages_deleted(group_call, std::move(deleted_message_ids));
-  if (!server_ids.empty()) {
-    td_->create_handler<DeleteGroupCallParticipantMessagesQuery>(std::move(promise))
-        ->send(input_group_call_id, sender_dialog_id, report_spam);
-  } else {
-    promise.set_value(Unit());
-  }
+  // the messages may exist on the server even if they aren't known locally
+  td_->create_handler<DeleteGroupCallParticipantMessagesQuery>(std::move(promise))
+      ->send(input_group_call_id, sender_dialog_id, report_spam);
 }
 
 td_api::object_ptr<td_api::liveStoryDonors> GroupCallManager::get_live_story_donors_object(
@@ -6760,7 +6796,7 @@ void GroupCallManager::set_group_call_participant_is_speaking(
   }
 
   if (is_speaking) {
-    on_user_speaking_in_group_call(group_call_id, dialog_id, date, false, is_recursive);
+    on_user_speaking_in_group_call(group_call_id, dialog_id, false, date, is_recursive);
   }
 
   if (group_call->audio_source == audio_source && group_call->is_speaking != is_speaking) {
@@ -7087,16 +7123,12 @@ void GroupCallManager::get_group_call_participants(
     td_api::object_ptr<td_api::InputGroupCall> input_group_call, int32 limit,
     Promise<td_api::object_ptr<td_api::groupCallParticipants>> &&promise) {
   TRY_RESULT_PROMISE(promise, group_call, InputGroupCall::get_input_group_call(td_, std::move(input_group_call)));
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   td_->create_handler<GetInputGroupCallParticipantsQuery>(std::move(promise))->send(group_call, limit);
 }
 
 void GroupCallManager::load_group_call_participants(GroupCallId group_call_id, int32 limit, Promise<Unit> &&promise) {
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
 
   TRY_RESULT_PROMISE(promise, input_group_call_id, get_input_group_call_id(group_call_id));
 
@@ -7175,6 +7207,23 @@ void GroupCallManager::leave_group_call(GroupCallId group_call_id, Promise<Unit>
     promise.set_result(std::move(result));
   });
   td_->create_handler<LeaveGroupCallQuery>(std::move(query_promise))->send(input_group_call_id, audio_source);
+}
+
+void GroupCallManager::on_closing() {
+  for (auto &it : group_calls_) {
+    auto *group_call = it.second.get();
+    CHECK(group_call != nullptr);
+    bool need_update = group_call->is_inited && (get_group_call_is_joined(group_call) || group_call->need_rejoin);
+    cancel_join_group_call_request(it.first, group_call);
+    if (group_call->is_inited && group_call->is_joined) {
+      on_group_call_left_impl(group_call, false, "on_closing");
+      need_update = true;
+    }
+    group_call->need_rejoin = false;
+    if (need_update) {
+      send_update_group_call(group_call, "on_closing");
+    }
+  }
 }
 
 void GroupCallManager::clear_group_call(GroupCall *group_call) {
@@ -7382,7 +7431,8 @@ void GroupCallManager::on_update_group_call_message_limits(telegram_api::object_
   }
   message_limits_ = new_limits;
   send_closure(G()->td(), &Td::send_update, message_limits_.get_update_group_call_message_levels_object());
-  G()->td_db()->get_binlog_pmc()->set("group_call_message_limits", log_event_store(message_limits_).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set("group_call_message_limits",
+                                      log_event_store(message_limits_, false).as_slice().str());
 }
 
 bool GroupCallManager::try_clear_group_call_participants(InputGroupCallId input_group_call_id) {
@@ -7398,6 +7448,7 @@ bool GroupCallManager::try_clear_group_call_participants(InputGroupCallId input_
     on_group_call_messages_deleted(group_call, group_call->messages.delete_all_messages());
 
     td_->star_manager_->add_pending_owned_star_count(group_call->pending_reaction_star_count, false);
+    group_call->pending_reaction_star_count = 0;
   }
 
   auto participants_it = group_call_participants_.find(input_group_call_id);
@@ -7540,19 +7591,21 @@ InputGroupCallId GroupCallManager::update_group_call(const tl_object_ptr<telegra
 
   bool need_update = false;
   auto *group_call = add_group_call(input_group_call_id, dialog_id, is_live_story);
+  if (group_call->is_inited && call.is_conference != group_call->is_conference) {
+    if (group_call->is_active && call.is_active) {
+      LOG(ERROR) << "Receive changed type of " << input_group_call_id;
+    }
+    call.is_conference = group_call->is_conference;
+  }
   call.group_call_id = group_call->group_call_id;
   call.dialog_id = dialog_id.is_valid() ? dialog_id : group_call->dialog_id;
-  call.is_live_story = group_call->is_live_story;
+  call.is_live_story = group_call->is_live_story && !call.is_conference;
   call.can_be_managed = call.is_active && !call.is_conference && can_manage_group_call(&call);
   call.can_self_unmute = call.is_active && (!call.mute_new_participants || call.can_be_managed || call.is_creator);
   call.can_choose_message_sender = group_call->can_choose_message_sender;
   if (!group_call->dialog_id.is_valid() && group_call->dialog_id != dialog_id) {
     need_update = true;
     group_call->dialog_id = dialog_id;
-  }
-  if (!group_call->is_live_story && is_live_story) {
-    need_update = true;
-    group_call->is_live_story = true;
   }
   if (call.is_active && join_params.empty() && !group_call->is_joined &&
       (group_call->need_rejoin || group_call->is_being_joined)) {
@@ -7566,6 +7619,7 @@ InputGroupCallId GroupCallManager::update_group_call(const tl_object_ptr<telegra
   if (!group_call->is_inited) {
     call.is_joined = group_call->is_joined;
     call.need_rejoin = group_call->need_rejoin;
+    call.is_being_joined = group_call->is_being_joined;
     call.is_being_left = group_call->is_being_left;
     call.is_speaking = group_call->is_speaking;
     call.is_my_video_paused = group_call->is_my_video_paused;
@@ -7600,10 +7654,6 @@ InputGroupCallId GroupCallManager::update_group_call(const tl_object_ptr<telegra
         need_update = true;
       }
     } else {
-      if (call.is_conference != group_call->is_conference) {
-        group_call->is_conference = call.is_conference;
-        need_update = true;
-      }
       if (call.is_rtmp_stream != group_call->is_rtmp_stream) {
         group_call->is_rtmp_stream = call.is_rtmp_stream;
         need_update = true;
@@ -8048,13 +8098,7 @@ bool GroupCallManager::set_group_call_unmuted_video_count(GroupCall *group_call,
 
 void GroupCallManager::update_group_call_dialog(const GroupCall *group_call, const char *source, bool force) {
   CHECK(group_call != nullptr);
-  if (!group_call->dialog_id.is_valid()) {
-    return;
-  }
-  if (group_call->is_live_story) {
-    if (group_call->is_active) {
-      dialog_live_stories_[group_call->dialog_id] = get_input_group_call_id(group_call->group_call_id).ok();
-    }
+  if (!group_call->dialog_id.is_valid() || group_call->is_live_story) {
     return;
   }
 
@@ -8091,7 +8135,7 @@ void GroupCallManager::set_blockchain_participant_ids(GroupCall *group_call, vec
   for (auto participant_id : participant_ids) {
     auto user_id = UserId(participant_id);
     if (user_id.is_valid()) {
-      td_->user_manager_->have_user_force(user_id, "on_call_state_updated");
+      td_->user_manager_->have_user_force(user_id, "set_blockchain_participant_ids");
     }
   }
   send_closure(G()->td(), &Td::send_update,
@@ -8122,8 +8166,9 @@ void GroupCallManager::on_call_verification_state_updated(GroupCall *group_call)
   }
   group_call->call_verification_state = std::move(state);
   send_closure(G()->td(), &Td::send_update,
-               td_api::make_object<td_api::updateGroupCallVerificationState>(
-                   group_call->group_call_id.get(), state.height, get_emojis_fingerprint(group_call)));
+               td_api::make_object<td_api::updateGroupCallVerificationState>(group_call->group_call_id.get(),
+                                                                             group_call->call_verification_state.height,
+                                                                             get_emojis_fingerprint(group_call)));
 }
 
 void GroupCallManager::send_outbound_group_call_blockchain_messages(GroupCall *group_call) {

@@ -46,9 +46,11 @@ class QuickReplyManager final : public Actor {
   QuickReplyManager &operator=(QuickReplyManager &&) = delete;
   ~QuickReplyManager() final;
 
-  static Status check_shortcut_name(CSlice name);
+  static Status check_shortcut_name(Slice name);
 
   void get_quick_reply_shortcuts(Promise<Unit> &&promise);
+
+  QuickReplyShortcutId get_persistent_shortcut_id(QuickReplyShortcutId shortcut_id) const;
 
   void set_quick_reply_shortcut_name(QuickReplyShortcutId shortcut_id, const string &name, Promise<Unit> &&promise);
 
@@ -278,6 +280,8 @@ class QuickReplyManager final : public Actor {
 
   Shortcut *get_shortcut(const string &name);
 
+  Shortcut *get_shortcut_by_random_ids(const vector<int64> &random_ids);
+
   vector<unique_ptr<Shortcut>>::iterator get_shortcut_it(QuickReplyShortcutId shortcut_id);
 
   vector<unique_ptr<QuickReplyMessage>>::iterator get_message_it(Shortcut *s, MessageId message_id);
@@ -306,6 +310,8 @@ class QuickReplyManager final : public Actor {
   QuickReplyMessage *add_local_message(Shortcut *s, MessageId reply_to_message_id, unique_ptr<MessageContent> &&content,
                                        bool invert_media, UserId via_bot_user_id, bool hide_via_bot,
                                        bool disable_web_page_preview, string &&send_emoji);
+
+  void move_local_messages(Shortcut *old_shortcut, Shortcut *new_shortcut, const char *source);
 
   bool is_shortcut_list_changed(const vector<unique_ptr<Shortcut>> &new_shortcuts) const;
 
@@ -411,6 +417,10 @@ class QuickReplyManager final : public Actor {
   void change_message_files(const QuickReplyMessage *m, const vector<FileId> &old_file_ids);
 
   void register_new_message(const QuickReplyMessage *m, const char *source);
+
+  void reserve_message_funds(const QuickReplyMessage *m);
+
+  void return_message_reserved_funds(const QuickReplyMessage *m);
 
   void register_message_content(const QuickReplyMessage *m, const char *source);
 

@@ -181,7 +181,7 @@ void DialogActionManager::on_dialog_action(DialogId dialog_id, MessageId top_thr
 
   {
     auto info = action.get_clicking_animated_emoji_action_info();
-    if (!info.data.empty()) {
+    if (info.message_id != 0) {
       if (date > G()->unix_time() - 10 && dialog_type == DialogType::User && dialog_id == typing_dialog_id) {
         td_->messages_manager_->on_message_animated_emoji_clicked(
             {dialog_id, MessageId(ServerMessageId(info.message_id))}, std::move(info.emoji), std::move(info.data));
@@ -202,7 +202,7 @@ void DialogActionManager::on_dialog_action(DialogId dialog_id, MessageId top_thr
   {
     auto info = action.get_text_draft_info();
     if (info.text_ != nullptr) {
-      auto period = td_->option_manager_->get_option_integer("pending_text_message_period", 0);
+      auto period = td_->option_manager_->get_option_integer("pending_text_message_period");
       if (date > G()->unix_time() - period && dialog_type == DialogType::User && dialog_id == typing_dialog_id) {
         send_closure(
             G()->td(), &Td::send_update,
@@ -220,7 +220,7 @@ void DialogActionManager::on_dialog_action(DialogId dialog_id, MessageId top_thr
   {
     auto info = action.get_rich_message_draft_info();
     if (info.message_ != nullptr) {
-      auto period = td_->option_manager_->get_option_integer("pending_text_message_period", 0);
+      auto period = td_->option_manager_->get_option_integer("pending_text_message_period");
       if (date > G()->unix_time() - period && dialog_type == DialogType::User && dialog_id == typing_dialog_id) {
         send_closure(
             G()->td(), &Td::send_update,

@@ -287,6 +287,7 @@ function split_file($file, $chunks, $undo) {
             'ActiveStoryState' => 'ActiveStoryState',
             'AffiliateType' => 'AffiliateType',
             'AgeVerificationParameters' => 'AgeVerificationParameters',
+            'AiComposeStyle' => 'AiComposeStyle',
             'AiComposeTone[^A-Z]' => 'AiComposeTone',
             'AiComposeToneExample' => 'AiComposeToneExample',
             'alarm_manager[_(-](?![.]get[(][)])|AlarmManager' => 'AlarmManager',
@@ -307,6 +308,7 @@ function split_file($file, $chunks, $undo) {
             'BotMenuButton|[a-z_]*_menu_button' => 'BotMenuButton',
             'send_bot_custom_query|answer_bot_custom_query|set_bot_updates_status' => 'BotQueries',
             'bot_recommendation_manager[_(-](?![.]get[(][)])|BotRecommendationManager' => 'BotRecommendationManager',
+            'BotProfileWidget' => 'BotProfileWidget',
             'BotVerification' => 'BotVerification',
             'BotVerifierSettings' => 'BotVerifierSettings',
             'BusinessAwayMessage' => 'BusinessAwayMessage',
@@ -403,6 +405,8 @@ function split_file($file, $chunks, $undo) {
             'MessageTopic' => 'MessageTopic',
             'MessageTtl' => 'MessageTtl',
             'MissingInvitee' => 'MissingInvitee',
+            'NewsFeedAction' => 'NewsFeedAction',
+            'news_feed_manager[_(-](?![.]get[(][)])|NewsFeedManager' => 'NewsFeedManager',
             'notification_manager[_(-](?![.]get[(][)])|NotificationManager|notifications[)]' => 'NotificationManager',
             'notification_settings_manager[_(-](?![.]get[(][)])|NotificationSettingsManager' => 'NotificationSettingsManager',
             'online_manager[_(-](?![.]get[(][)])|OnlineManager' => 'OnlineManager',
@@ -442,6 +446,7 @@ function split_file($file, $chunks, $undo) {
             'secure_manager[_(-](?![.]get[(][)])|SecureManager' => 'SecureManager',
             'SentEmailCode' => 'SentEmailCode',
             'SharedDialog' => 'SharedDialog',
+            'sim_binding_manager[_(-](?![.]get[(][)])|SimBindingManager' => 'SimBindingManager',
             'sponsored_message_manager[_(-](?![.]get[(][)])|SponsoredMessageManager' => 'SponsoredMessageManager',
             'StarAmount' => 'StarAmount',
             'StarGift[^A-Z]' => 'StarGift',
@@ -509,7 +514,8 @@ function split_file($file, $chunks, $undo) {
             'WebDomainException' => 'WebDomainException',
             'WebPageId(Hash)?' => 'WebPageId',
             'web_pages_manager[_(-](?![.]get[(][)])|WebPagesManager' => 'WebPagesManager',
-            'welcome_message_manager[_(-](?![.]get[(][)])|WelcomeMessageManager' => 'WelcomeMessageManager');
+            'welcome_message_manager[_(-](?![.]get[(][)])|WelcomeMessageManager' => 'WelcomeMessageManager',
+            'widget_manager[_(-](?![.]get[(][)])|WidgetManager' => 'WidgetManager');
 
         foreach ($td_methods as $pattern => $header) {
             if (strpos($cpp_name, $header) !== false) {

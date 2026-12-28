@@ -114,6 +114,7 @@
 #include "td/telegram/net/Proxy.h"
 #include "td/telegram/net/ProxyChecker.h"
 #include "td/telegram/net/WebProxyManager.h"
+#include "td/telegram/NewsFeedManager.h"
 #include "td/telegram/NotificationGroupId.h"
 #include "td/telegram/NotificationId.h"
 #include "td/telegram/NotificationManager.h"
@@ -146,6 +147,7 @@
 #include "td/telegram/SecureManager.h"
 #include "td/telegram/SecureValue.h"
 #include "td/telegram/SentEmailCode.h"
+#include "td/telegram/SimBindingManager.h"
 #include "td/telegram/SponsoredMessageManager.h"
 #include "td/telegram/StarGiftCollectionId.h"
 #include "td/telegram/StarGiftId.h"
@@ -189,10 +191,12 @@
 #include "td/telegram/WebPageId.h"
 #include "td/telegram/WebPagesManager.h"
 #include "td/telegram/WelcomeMessageManager.h"
+#include "td/telegram/WidgetManager.h"
 
 #include "td/utils/algorithm.h"
 #include "td/utils/Slice.h"
 #include "td/utils/Status.h"
+#include "td/utils/utf8.h"
 
 #include <tuple>
 #include <type_traits>
@@ -1910,7 +1914,7 @@ void Requests::run_request(uint64 id, td_api::object_ptr<td_api::Function> &&fun
   downcast_call(*function, [this, id](auto &request) { this->on_request(id, request); });
 }
 
-void Requests::send_error_raw(uint64 id, int32 code, CSlice error) {
+void Requests::send_error_raw(uint64 id, int32 code, Slice error) {
   send_closure(td_actor_, &Td::send_error_impl, id, td_api::make_object<td_api::error>(code, error.str()));
 }
 
@@ -2049,7 +2053,14 @@ void Requests::on_request(uint64 id, const td_api::setTdlibParameters &request) 
 
 void Requests::on_request(uint64 id, td_api::setDatabaseEncryptionKey &request) {
   CREATE_OK_REQUEST_PROMISE();
-  G()->td_db()->get_binlog()->change_key(TdDb::as_db_key(std::move(request.new_encryption_key_)), std::move(promise));
+  auto query_promise = PromiseCreator::lambda([promise = std::move(promise)](Result<Unit> result) mutable {
+    if (result.is_error()) {
+      return promise.set_error(400, result.error().public_message());
+    }
+    promise.set_value(Unit());
+  });
+  G()->td_db()->get_binlog()->change_key(TdDb::as_db_key(std::move(request.new_encryption_key_)),
+                                         std::move(query_promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getAuthorizationState &request) {
@@ -2212,6 +2223,8 @@ void Requests::on_request(uint64 id, const td_api::getCurrentState &request) {
 
     td_->background_manager_->get_current_state(updates);
 
+    td_->theme_manager_->get_current_state(updates);
+
     td_->animations_manager_->get_current_state(updates);
 
     td_->attach_menu_manager_->get_current_state(updates);
@@ -2252,6 +2265,8 @@ void Requests::on_request(uint64 id, const td_api::getCurrentState &request) {
 
     td_->star_manager_->get_current_state(updates);
 
+    td_->star_gift_manager_->get_current_state(updates);
+
     td_->group_call_manager_->get_current_state(updates);
 
     td_->message_query_manager_->get_current_state(updates);
@@ -2261,6 +2276,14 @@ void Requests::on_request(uint64 id, const td_api::getCurrentState &request) {
     td_->translation_manager_->get_current_state(updates);
 
     td_->web_browser_manager_->get_current_state(updates);
+
+    td_->news_feed_manager_->get_current_state(updates);
+
+    if (!td_->auth_manager_->is_bot()) {
+      td_->download_manager_->get_current_state(updates);
+    }
+
+    td_->sim_binding_manager_->get_current_state(updates);
 
     // TODO updateFileGenerationStart generation_id:int64 original_path:string destination_path:string conversion:string = Update;
     // TODO updateCall call:call = Update;
@@ -2517,6 +2540,12 @@ void Requests::on_request(uint64 id, td_api::checkPhoneNumberCode &request) {
   td_->phone_number_manager_->check_code(std::move(request.code_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::reportSimBindingDiagnostics &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->sim_binding_manager_->report_sim_binding_diagnostics(std::move(request.events_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::getUserLink &request) {
   CHECK_IS_USER();
   CREATE_REQUEST_PROMISE();
@@ -2756,6 +2785,32 @@ void Requests::on_request(uint64 id, const td_api::reportVideoMessageAdvertiseme
                                                               std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::getNewsfeedSponsoredMessages &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->sponsored_message_manager_->get_news_feed_sponsored_messages(request.for_recommendations_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::viewNewsfeedSponsoredMessage &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->sponsored_message_manager_->view_news_feed_sponsored_message(request.message_id_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::clickNewsfeedSponsoredMessage &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->sponsored_message_manager_->click_news_feed_sponsored_message(request.message_id_, request.is_media_click_,
+                                                                     request.from_fullscreen_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::reportNewsfeedSponsoredMessage &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->sponsored_message_manager_->report_news_feed_sponsored_message(request.message_id_, request.option_id_,
+                                                                      std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::getMessageThread &request) {
   CHECK_IS_USER();
   CREATE_REQUEST(GetMessageThreadRequest, request.chat_id_, request.message_id_);
@@ -2946,6 +3001,18 @@ void Requests::on_request(uint64 id, td_api::fixRichMessageWithAi &request) {
   td_->translation_manager_->proofread_rich_message_with_ai(std::move(request.message_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::fixRecognizedTextWithAi &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->translation_manager_->fix_recognized_text_with_ai(std::move(request.text_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::fixRecognizedRichMessageWithAi &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->translation_manager_->fix_recognized_rich_message_with_ai(std::move(request.message_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::recognizeSpeech &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
@@ -2960,6 +3027,25 @@ void Requests::on_request(uint64 id, const td_api::rateSpeechRecognition &reques
                                                        request.is_good_, std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::recognizeSpeechInFile &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->transcription_manager_->recognize_speech_in_file(std::move(request.audio_file_), request.recognition_id_,
+                                                        std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getSpeechRecognitionLanguages &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->transcription_manager_->get_speech_recognition_languages(DialogId(request.chat_id_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getSpeechRecognitionModels &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->transcription_manager_->get_speech_recognition_models(request.version_, std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::getFile &request) {
   auto file_object = td_->file_manager_->get_file_object(FileId(request.file_id_, 0));
   if (file_object->id_ == 0) {
@@ -2972,7 +3058,7 @@ void Requests::on_request(uint64 id, const td_api::getFile &request) {
 
 void Requests::on_request(uint64 id, td_api::getRemoteFile &request) {
   CLEAN_INPUT_STRING(request.remote_file_id_);
-  auto file_type = request.file_type_ == nullptr ? FileType::Temp : get_file_type(*request.file_type_);
+  auto file_type = request.file_type_ == nullptr ? FileType::Temp : get_file_type(*request.file_type_, false);
   auto r_file_id = td_->file_manager_->from_persistent_id(request.remote_file_id_, file_type);
   if (r_file_id.is_error()) {
     send_closure(td_actor_, &Td::send_error, id, r_file_id.move_as_error());
@@ -3026,7 +3112,7 @@ void Requests::on_request(uint64 id, td_api::optimizeStorage &request) {
       return send_error_raw(id, 400, "File type must be non-empty");
     }
 
-    file_types.push_back(get_file_type(*file_type));
+    file_types.push_back(get_file_type(*file_type, false));
   }
   FileGcParameters parameters(request.size_, request.ttl_, request.count_, request.immunity_delay_,
                               std::move(file_types), DialogId::get_dialog_ids(request.chat_ids_),
@@ -3086,7 +3172,7 @@ void Requests::on_request(uint64 id, td_api::addNetworkStatistics &request) {
       auto file_entry = move_tl_object_as<td_api::networkStatisticsEntryFile>(request.entry_);
       entry.is_call = false;
       if (file_entry->file_type_ != nullptr) {
-        entry.file_type = get_file_type(*file_entry->file_type_);
+        entry.file_type = get_file_type(*file_entry->file_type_, true);
       }
       entry.net_type = get_net_type(file_entry->network_type_);
       entry.rx = file_entry->received_bytes_;
@@ -3427,6 +3513,12 @@ void Requests::on_request(uint64 id, const td_api::getCommunityFullInfo &request
   td_->community_manager_->get_community_full(CommunityId(request.community_id_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::getJoinedCommunities &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->community_manager_->get_joined_communities(std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::createCommunity &request) {
   CHECK_IS_USER();
   CLEAN_INPUT_STRING(request.name_);
@@ -3448,11 +3540,100 @@ void Requests::on_request(uint64 id, const td_api::setCommunityPhoto &request) {
   td_->community_manager_->set_community_photo(CommunityId(request.community_id_), request.photo_, std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::setCommunityNotificationSettings &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->set_community_notification_settings(
+      CommunityId(request.community_id_), std::move(request.notification_settings_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::setCommunityPermissions &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
   td_->community_manager_->set_community_permissions(CommunityId(request.community_id_), request.permissions_,
                                                      std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::addCommunityChat &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->add_community_dialog(CommunityId(request.community_id_), DialogId(request.chat_id_),
+                                                request.is_hidden_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::removeCommunityChat &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->remove_community_dialog(CommunityId(request.community_id_), DialogId(request.chat_id_),
+                                                   std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getCommunityAddChatRequests &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.offset_);
+  CREATE_REQUEST_PROMISE();
+  td_->community_manager_->get_community_add_dialog_requests(CommunityId(request.community_id_), request.offset_,
+                                                             request.limit_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::processCommunityAddChatRequest &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->process_community_add_dialog_request(
+      CommunityId(request.community_id_), DialogId(request.chat_id_), request.approve_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::processCommunityAddChatRequests &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->process_community_add_dialog_requests(CommunityId(request.community_id_), request.approve_,
+                                                                 std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::toggleCommunityAreChatsCollapsed &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->toggle_community_are_dialogs_collapsed(CommunityId(request.community_id_),
+                                                                  request.are_chats_collapsed_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::toggleCommunityMemberIsBanned &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  TRY_RESULT_PROMISE(promise, participant_dialog_id,
+                     get_message_sender_dialog_id(td_, request.member_id_, false, false));
+  td_->community_manager_->toggle_community_participant_is_banned(
+      CommunityId(request.community_id_), participant_dialog_id, request.is_banned_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::setCommunityMemberAdministratorRights &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->community_manager_->set_community_participant_administrator_rights(
+      CommunityId(request.community_id_), UserId(request.user_id_), std::move(request.rights_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getCommunityMemberChats &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  TRY_RESULT_PROMISE(promise, participant_dialog_id,
+                     get_message_sender_dialog_id(td_, request.member_id_, false, false));
+  td_->community_manager_->get_community_participant_dialogs(CommunityId(request.community_id_), participant_dialog_id,
+                                                             std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getCommunityAdministrators &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->community_manager_->get_community_administrators(CommunityId(request.community_id_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getCommunityBannedMembers &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.query_);
+  CREATE_REQUEST_PROMISE();
+  td_->community_manager_->get_community_banned_participants(CommunityId(request.community_id_), request.query_,
+                                                             request.offset_, request.limit_, std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::deleteCommunity &request) {
@@ -3533,6 +3714,12 @@ void Requests::on_request(uint64 id, const td_api::getSuitablePersonalChats &req
   td_->chat_manager_->get_created_public_dialogs(PublicDialogType::ForPersonalDialog, std::move(promise), false);
 }
 
+void Requests::on_request(uint64 id, const td_api::getSuitableCommunityChats &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->chat_manager_->get_created_public_dialogs(PublicDialogType::ForCommunityDialog, std::move(promise), false);
+}
+
 void Requests::on_request(uint64 id, td_api::searchRecentlyFoundChats &request) {
   CHECK_IS_USER();
   CLEAN_INPUT_STRING(request.query_);
@@ -3597,13 +3784,13 @@ void Requests::on_request(uint64 id, const td_api::listenToAudio &request) {
                                                    std::move(promise));
 }
 
-void Requests::on_request(uint64 id, const td_api::sendMessageViewMetrics &request) {
+void Requests::on_request(uint64 id, td_api::sendMessageViewMetrics &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
-  td_->message_query_manager_->send_message_view_metrics(DialogId(request.chat_id_), MessageId(request.message_id_),
-                                                         request.time_in_view_ms_, request.active_time_in_view_ms_,
-                                                         request.height_to_viewport_ratio_per_mille_,
-                                                         request.seen_range_ratio_per_mille_, std::move(promise));
+  td_->message_query_manager_->send_message_view_metrics(
+      DialogId(request.chat_id_), MessageId(request.message_id_), request.time_in_view_ms_,
+      request.active_time_in_view_ms_, request.height_to_viewport_ratio_per_mille_, request.seen_range_ratio_per_mille_,
+      get_message_source(request.source_), std::move(request.recommendation_), std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getInternalLink &request) {
@@ -3615,7 +3802,8 @@ void Requests::on_request(uint64 id, const td_api::getInternalLink &request) {
   }
 }
 
-void Requests::on_request(uint64 id, const td_api::getInternalLinkType &request) {
+void Requests::on_request(uint64 id, td_api::getInternalLinkType &request) {
+  CLEAN_INPUT_STRING(request.link_);
   auto type = LinkManager::parse_internal_link(request.link_);
   send_closure(td_actor_, &Td::send_result, id, type == nullptr ? nullptr : type->get_internal_link_type_object());
 }
@@ -3678,6 +3866,119 @@ void Requests::on_request(uint64 id, const td_api::getChatHistory &request) {
   CHECK_IS_USER();
   CREATE_REQUEST(GetChatHistoryRequest, request.chat_id_, request.from_message_id_, request.offset_, request.limit_,
                  request.only_local_);
+}
+
+void Requests::on_request(uint64 id, td_api::getNewsfeed &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->news_feed_manager_->get_news_feed(std::move(request.from_position_), request.from_read_position_,
+                                         request.offset_, request.limit_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::readNewsfeed &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->read_news_feed(std::move(request.position_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getRecommendedNewsfeed &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->news_feed_manager_->get_recommended_news_feed(request.limit_, request.refresh_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::searchRecommendedNewsfeed &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.query_);
+  CREATE_REQUEST_PROMISE();
+  td_->news_feed_manager_->search_recommended_news_feed(request.query_, request.limit_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getNewsfeedInterestCategories &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->news_feed_manager_->get_news_feed_interest_categories(std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::setNewsfeedInterestCategories &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_interest_categories(std::move(request.category_ids_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::setNewsfeedSources &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_sources(request.exclude_archived_chats_, request.chat_folder_ids_,
+                                                 std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::setNewsfeedRecommendedTabSelected &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_recommended_tab_selected(request.is_selected_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::setNewsfeedExpandedView &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_expanded_view(request.use_expanded_view_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::setRecommendedNewsfeedTranslationSettings &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.language_code_);
+  for (auto &language_code : request.do_not_translate_language_codes_) {
+    CLEAN_INPUT_STRING(language_code);
+  }
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_recommended_news_feed_translation_settings(
+      request.language_code_, std::move(request.do_not_translate_language_codes_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getNewsfeedHiddenChats &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.query_);
+  CLEAN_INPUT_STRING(request.offset_);
+  CREATE_REQUEST_PROMISE();
+  td_->news_feed_manager_->get_news_feed_hidden_chats(request.query_, request.offset_, request.limit_,
+                                                      std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::setNewsfeedChatIsHidden &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_chat_is_hidden(DialogId(request.chat_id_), request.is_hidden_,
+                                                        std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::translateNewsfeedMessages &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.to_language_code_);
+  CREATE_REQUEST_PROMISE();
+  vector<MessageFullId> message_full_ids;
+  for (const auto &message_full_id : request.message_full_ids_) {
+    if (message_full_id == nullptr) {
+      return promise.set_error(400, "Message identifier must be non-empty");
+    }
+    message_full_ids.emplace_back(DialogId(message_full_id->chat_id_), MessageId(message_full_id->message_id_));
+  }
+  td_->messages_manager_->translate_news_feed_messages(message_full_ids, request.to_language_code_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::setNewsfeedMessageInterest &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->set_news_feed_message_interest({DialogId(request.chat_id_), MessageId(request.message_id_)},
+                                                          request.is_interesting_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::sendNewsfeedEvent &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->news_feed_manager_->send_news_feed_event(
+      {DialogId(request.chat_id_), MessageId(request.message_id_)}, request.action_, request.duration_ms_,
+      get_message_source(request.source_), std::move(request.recommendation_), std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::deleteChatHistory &request) {
@@ -3759,8 +4060,8 @@ void Requests::on_request(uint64 id, td_api::searchSavedMessages &request) {
 void Requests::on_request(uint64 id, const td_api::searchCallMessages &request) {
   CHECK_IS_USER();
   CREATE_REQUEST_PROMISE();
-  td_->messages_manager_->search_call_messages(request.offset_, request.limit_, request.only_missed_,
-                                               std::move(promise));
+  td_->message_query_manager_->search_call_messages(request.offset_, request.limit_, request.only_missed_,
+                                                    std::move(promise));
 }
 
 void Requests::on_request(uint64 id, td_api::searchOutgoingDocumentMessages &request) {
@@ -3892,9 +4193,22 @@ void Requests::on_request(uint64 id, const td_api::getChatMessageCount &request)
   CHECK_IS_USER();
   CREATE_COUNT_REQUEST_PROMISE();
   DialogId dialog_id(request.chat_id_);
-  td_->messages_manager_->get_dialog_message_count(dialog_id, request.topic_id_,
-                                                   get_message_search_filter(request.filter_), request.return_local_,
-                                                   std::move(promise));
+  td_->message_query_manager_->get_dialog_message_count(dialog_id, request.topic_id_,
+                                                        get_message_search_filter(request.filter_),
+                                                        request.return_local_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getChatMessageCounts &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  auto query_promise = PromiseCreator::lambda([promise = std::move(promise)](Result<vector<int32>> r_counts) mutable {
+    TRY_RESULT_PROMISE(promise, counts, std::move(r_counts));
+    promise.set_value(td_api::make_object<td_api::chatMessageCounts>(std::move(counts)));
+  });
+  DialogId dialog_id(request.chat_id_);
+  td_->message_query_manager_->get_dialog_message_counts(dialog_id, request.topic_id_,
+                                                         transform(request.filters_, get_message_search_filter),
+                                                         request.return_local_, std::move(query_promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getChatMessagePosition &request) {
@@ -4180,9 +4494,9 @@ void Requests::on_request(uint64 id, const td_api::deleteMessages &request) {
 void Requests::on_request(uint64 id, const td_api::deleteEphemeralMessage &request) {
   CHECK_IS_BOT();
   CREATE_OK_REQUEST_PROMISE();
-  td_->message_query_manager_->delete_ephemeral_message_on_server(
-      DialogId(request.chat_id_), DialogId(UserId(request.receiver_user_id_)),
-      EphemeralMessageId(request.ephemeral_message_id_), 0, std::move(promise));
+  td_->message_query_manager_->delete_ephemeral_message(DialogId(request.chat_id_), UserId(request.receiver_user_id_),
+                                                        EphemeralMessageId(request.ephemeral_message_id_),
+                                                        std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::deleteChatMessagesBySender &request) {
@@ -4375,6 +4689,16 @@ void Requests::on_request(uint64 id, td_api::editMessageReplyMarkup &request) {
                  std::move(request.reply_markup_));
 }
 
+void Requests::on_request(uint64 id, td_api::editMessageWidgetData &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.public_data_);
+  CLEAN_INPUT_STRING(request.chat_data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->widget_manager_->edit_message_widget_data({DialogId(request.chat_id_), MessageId(request.message_id_)},
+                                                 request.edit_public_data_, request.public_data_,
+                                                 request.edit_chat_data_, request.chat_data_, std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::editInlineMessageText &request) {
   CHECK_IS_BOT();
   CLEAN_INPUT_STRING(request.inline_message_id_);
@@ -4417,6 +4741,40 @@ void Requests::on_request(uint64 id, td_api::editInlineMessageReplyMarkup &reque
                                                                  std::move(request.reply_markup_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::editInlineMessageWidgetData &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.inline_message_id_);
+  CLEAN_INPUT_STRING(request.public_data_);
+  CLEAN_INPUT_STRING(request.chat_data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->inline_message_manager_->edit_inline_message_widget_data(request.inline_message_id_, request.edit_public_data_,
+                                                                request.public_data_, request.edit_chat_data_,
+                                                                request.chat_data_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::editWidgetData &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.public_data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->widget_manager_->edit_widget_data(request.widget_id_, request.public_data_, request.cache_time_,
+                                         std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::editBotProfileWidgetData &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.public_data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->widget_manager_->edit_bot_profile_widget_data(request.public_data_, request.cache_time_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::editBotProfileWidgetChatData &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.chat_data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->widget_manager_->edit_bot_profile_widget_chat_data(UserId(request.user_id_), request.chat_data_,
+                                                          std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::editEphemeralMessage &request) {
   CHECK_IS_BOT();
   CREATE_OK_REQUEST_PROMISE();
@@ -4436,7 +4794,7 @@ void Requests::on_request(uint64 id, td_api::editEphemeralMessageCaption &reques
 
 void Requests::on_request(uint64 id, td_api::replyToCallbackQueryWithEphemeralMessage &request) {
   CHECK_IS_BOT();
-  CREATE_OK_REQUEST_PROMISE();
+  CREATE_REQUEST_PROMISE();
   td_->message_query_manager_->edit_callback_query_message(
       request.callback_query_id_, request.replace_callback_query_message_, request.protect_content_,
       std::move(request.reply_markup_), std::move(request.input_message_content_), std::move(promise));
@@ -4797,7 +5155,8 @@ void Requests::on_request(uint64 id, const td_api::canPostStory &request) {
 void Requests::on_request(uint64 id, td_api::postStory &request) {
   CREATE_REQUEST_PROMISE();
   td_->story_manager_->send_story(DialogId(request.chat_id_), std::move(request.content_), std::move(request.areas_),
-                                  std::move(request.caption_), std::move(request.privacy_settings_),
+                                  std::move(request.caption_), std::move(request.music_),
+                                  std::move(request.privacy_settings_),
                                   StoryAlbumId::get_story_album_ids(request.album_ids_), request.active_period_,
                                   std::move(request.from_story_full_id_), request.is_posted_to_chat_page_,
                                   request.protect_content_, std::move(promise));
@@ -4824,6 +5183,13 @@ void Requests::on_request(uint64 id, const td_api::editStoryCover &request) {
   CREATE_OK_REQUEST_PROMISE();
   td_->story_manager_->edit_story_cover(DialogId(request.story_poster_chat_id_), StoryId(request.story_id_),
                                         request.cover_frame_timestamp_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::editStoryMusic &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->story_manager_->edit_story_music(DialogId(request.story_poster_chat_id_), StoryId(request.story_id_),
+                                        std::move(request.music_), std::move(promise));
 }
 
 void Requests::on_request(uint64 id, td_api::setStoryPrivacySettings &request) {
@@ -4903,10 +5269,16 @@ void Requests::on_request(uint64 id, td_api::getForumTopics &request) {
   CHECK_IS_USER();
   CLEAN_INPUT_STRING(request.query_);
   CREATE_REQUEST_PROMISE();
-  td_->forum_topic_manager_->get_forum_topics(DialogId(request.chat_id_), std::move(request.query_),
-                                              request.offset_date_, MessageId(request.offset_message_id_),
-                                              ForumTopicId(request.offset_forum_topic_id_), request.limit_,
-                                              std::move(promise));
+  td_->forum_topic_manager_->get_forum_topics(
+      DialogId(request.chat_id_), std::move(request.query_), CustomEmojiId(request.icon_custom_emoji_id_),
+      request.exclude_open_, request.exclude_closed_, request.offset_date_, MessageId(request.offset_message_id_),
+      ForumTopicId(request.offset_forum_topic_id_), request.limit_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getForumTopicPopularIcons &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->forum_topic_manager_->get_forum_topic_popular_icons(DialogId(request.chat_id_), std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::toggleForumTopicIsClosed &request) {
@@ -5127,6 +5499,11 @@ void Requests::on_request(uint64 id, const td_api::createCall &request) {
   if (request.protocol_ == nullptr) {
     return send_error_raw(id, 400, "Call protocol must be non-empty");
   }
+  for (const auto &library_version : request.protocol_->library_versions_) {
+    if (!check_utf8(library_version)) {
+      return send_error_raw(id, 400, "Strings must be encoded in UTF-8");
+    }
+  }
 
   CREATE_REQUEST_PROMISE();
   auto query_promise = PromiseCreator::lambda([promise = std::move(promise)](Result<CallId> result) mutable {
@@ -5144,6 +5521,11 @@ void Requests::on_request(uint64 id, const td_api::acceptCall &request) {
   CHECK_IS_USER();
   if (request.protocol_ == nullptr) {
     return send_error_raw(id, 400, "Call protocol must be non-empty");
+  }
+  for (const auto &library_version : request.protocol_->library_versions_) {
+    if (!check_utf8(library_version)) {
+      return send_error_raw(id, 400, "Strings must be encoded in UTF-8");
+    }
   }
   CREATE_OK_REQUEST_PROMISE();
   send_closure(G()->call_manager(), &CallManager::accept_call, CallId(request.call_id_),
@@ -5186,6 +5568,12 @@ void Requests::on_request(uint64 id, td_api::sendCallLog &request) {
   CREATE_OK_REQUEST_PROMISE();
   send_closure(G()->call_manager(), &CallManager::send_call_log, std::move(request.call_id_),
                std::move(request.log_file_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getCallPacketRecoveryModel &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  send_closure(G()->call_manager(), &CallManager::get_call_packet_recovery_model, request.version_, std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getVideoChatAvailableParticipants &request) {
@@ -5890,6 +6278,13 @@ void Requests::on_request(uint64 id, td_api::setChatDraftMessage &request) {
                                                                        std::move(request.draft_message_)));
 }
 
+void Requests::on_request(uint64 id, td_api::setChatTextCompositionParameters &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->message_query_manager_->set_dialog_text_composition_parameters(
+      DialogId(request.chat_id_), std::move(request.text_composition_parameters_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::toggleChatHasProtectedContent &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
@@ -6212,6 +6607,13 @@ void Requests::on_request(uint64 id, const td_api::leaveChat &request) {
                                                                   std::move(new_status), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::toggleChatIsHiddenFromChatLists &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->dialog_participant_manager_->toggle_dialog_is_hidden_from_chat_lists(
+      DialogId(request.chat_id_), request.is_hidden_from_chat_lists_, std::move(promise));
+}
+
 void Requests::on_request(uint64 id, const td_api::addChatMember &request) {
   CHECK_IS_USER();
   CREATE_REQUEST_PROMISE();
@@ -6519,7 +6921,7 @@ void Requests::on_request(uint64 id, const td_api::getSuggestedFileName &request
 
 void Requests::on_request(uint64 id, const td_api::preliminaryUploadFile &request) {
   CREATE_REQUEST_PROMISE();
-  auto file_type = request.file_type_ == nullptr ? FileType::Temp : get_file_type(*request.file_type_);
+  auto file_type = request.file_type_ == nullptr ? FileType::Temp : get_file_type(*request.file_type_, false);
   td_->file_manager_->preliminary_upload_file(request.file_, file_type, request.priority_, std::move(promise));
 }
 
@@ -7042,6 +7444,19 @@ void Requests::on_request(uint64 id, td_api::setManagedBotAccessSettings &reques
                                                   std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::inviteUsersToBot &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->bot_info_manager_->invite_users_to_bot(UserId(request.bot_user_id_), UserId::get_user_ids(request.user_ids_),
+                                              std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::setBotSettings &request) {
+  CREATE_OK_REQUEST_PROMISE();
+  td_->bot_info_manager_->set_bot_settings(UserId(request.bot_user_id_), std::move(request.settings_),
+                                           std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::setBotName &request) {
   CLEAN_INPUT_STRING(request.name_);
   CREATE_OK_REQUEST_PROMISE();
@@ -7137,6 +7552,9 @@ void Requests::on_request(uint64 id, td_api::setBusinessLocation &request) {
 
 void Requests::on_request(uint64 id, td_api::setBusinessOpeningHours &request) {
   CHECK_IS_USER();
+  if (request.opening_hours_ != nullptr) {
+    CLEAN_INPUT_STRING(request.opening_hours_->time_zone_id_);
+  }
   CREATE_OK_REQUEST_PROMISE();
   td_->business_manager_->set_business_work_hours(BusinessWorkHours(std::move(request.opening_hours_)),
                                                   std::move(promise));
@@ -7146,18 +7564,22 @@ void Requests::on_request(uint64 id, td_api::setBusinessGreetingMessageSettings 
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
   td_->business_manager_->set_business_greeting_message(
-      BusinessGreetingMessage(std::move(request.greeting_message_settings_)), std::move(promise));
+      BusinessGreetingMessage(td_, std::move(request.greeting_message_settings_)), std::move(promise));
 }
 
 void Requests::on_request(uint64 id, td_api::setBusinessAwayMessageSettings &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
-  td_->business_manager_->set_business_away_message(BusinessAwayMessage(std::move(request.away_message_settings_)),
+  td_->business_manager_->set_business_away_message(BusinessAwayMessage(td_, std::move(request.away_message_settings_)),
                                                     std::move(promise));
 }
 
 void Requests::on_request(uint64 id, td_api::setBusinessStartPage &request) {
   CHECK_IS_USER();
+  if (request.start_page_ != nullptr) {
+    CLEAN_INPUT_STRING(request.start_page_->title_);
+    CLEAN_INPUT_STRING(request.start_page_->message_);
+  }
   CREATE_OK_REQUEST_PROMISE();
   td_->business_manager_->set_business_intro(BusinessIntro(td_, std::move(request.start_page_)), std::move(promise));
 }
@@ -7417,7 +7839,7 @@ void Requests::on_request(uint64 id, const td_api::toggleSupergroupIsForum &requ
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
   td_->chat_manager_->toggle_channel_is_forum(ChannelId(request.supergroup_id_), request.is_forum_,
-                                              request.has_forum_tabs_, std::move(promise));
+                                              request.has_forum_tabs_, request.has_forum_sidebar_, std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::toggleSupergroupIsBroadcastGroup &request) {
@@ -7451,9 +7873,12 @@ void Requests::on_request(uint64 id, const td_api::getSupergroupMembers &request
         }
       });
   ChannelId channel_id(request.supergroup_id_);
-  td_->dialog_participant_manager_->get_channel_participants(
-      channel_id, ChannelParticipantFilter(td_, DialogId(channel_id), request.filter_), string(), request.offset_,
-      request.limit_, -1, std::move(query_promise));
+  ChannelParticipantFilter filter(td_, DialogId(channel_id), request.filter_);
+  if (!filter.is_query_valid()) {
+    return query_promise.set_error(400, "Strings must be encoded in UTF-8");
+  }
+  td_->dialog_participant_manager_->get_channel_participants(channel_id, std::move(filter), string(), request.offset_,
+                                                             request.limit_, -1, std::move(query_promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::closeSecretChat &request) {
@@ -7885,6 +8310,12 @@ void Requests::on_request(uint64 id, const td_api::removeChatActionBar &request)
   td_->messages_manager_->remove_dialog_action_bar(DialogId(request.chat_id_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::markChatAsNotSpam &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->dialog_manager_->mark_dialog_as_not_spam(DialogId(request.chat_id_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::reportChat &request) {
   CHECK_IS_USER();
   CLEAN_INPUT_STRING(request.text_);
@@ -8060,6 +8491,13 @@ void Requests::on_request(uint64 id, td_api::sendTonWalletTransfer &request) {
       request.amount_, request.comment_, request.is_comment_encrypted_, request.sending_id_, std::move(promise));
 }
 
+void Requests::on_request(uint64 id, const td_api::sendTonWalletTransaction &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->ton_wallet_manager_->send_ton_wallet_transaction(request.regular_transaction_data_,
+                                                        request.gasless_transaction_data_, std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::deleteTonWallet &request) {
   CHECK_IS_USER();
   CLEAN_INPUT_STRING(request.password_);
@@ -8105,6 +8543,25 @@ void Requests::on_request(uint64 id, td_api::setTonWalletCardStickers &request) 
   CREATE_REQUEST_PROMISE();
   td_->ton_wallet_manager_->set_ton_wallet_card_stickers(std::move(request.stickers_), request.background_nft_address_,
                                                          std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getTonWalletStakingInfo &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->ton_wallet_manager_->get_ton_wallet_staking_info(std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getTonWalletStakeTransaction &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->ton_wallet_manager_->get_ton_wallet_stake_transaction(request.amount_, request.stake_all_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getTonWalletUnstakeTransaction &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->ton_wallet_manager_->get_ton_wallet_unstake_transaction(request.amount_, request.withdraw_all_,
+                                                               std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getTonConnectSessions &request) {
@@ -8296,6 +8753,12 @@ void Requests::on_request(uint64 id, td_api::getGramWithdrawalUrl &request) {
   CLEAN_INPUT_STRING(request.password_);
   CREATE_HTTP_URL_REQUEST_PROMISE();
   td_->star_manager_->get_ton_withdrawal_url(request.password_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::withdrawGrams &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->star_manager_->withdraw_ton_revenue(std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getMessageStatistics &request) {
@@ -8729,6 +9192,33 @@ void Requests::on_request(uint64 id, td_api::getCallbackQueryAnswer &request) {
                                                       std::move(request.payload_), std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::getWidgetQueryAnswer &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->widget_manager_->send_widget_query({DialogId(request.chat_id_), MessageId(request.message_id_)},
+                                          std::move(request.query_type_), std::move(request.data_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getWidgetPublicData &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->widget_manager_->get_widget_public_data({DialogId(request.chat_id_), MessageId(request.message_id_)},
+                                               std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getBotProfileWidgetQueryAnswer &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->widget_manager_->send_bot_profile_widget_query(UserId(request.bot_user_id_), std::move(request.query_type_),
+                                                      std::move(request.data_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::getBotProfileWidgetPublicData &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->widget_manager_->get_bot_profile_widget_public_data(UserId(request.bot_user_id_), std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::answerCallbackQuery &request) {
   CHECK_IS_BOT();
   CLEAN_INPUT_STRING(request.text_);
@@ -8736,6 +9226,13 @@ void Requests::on_request(uint64 id, td_api::answerCallbackQuery &request) {
   CREATE_OK_REQUEST_PROMISE();
   td_->callback_queries_manager_->answer_callback_query(request.callback_query_id_, request.text_, request.show_alert_,
                                                         request.url_, request.cache_time_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::answerWidgetQuery &request) {
+  CHECK_IS_BOT();
+  CLEAN_INPUT_STRING(request.data_);
+  CREATE_OK_REQUEST_PROMISE();
+  td_->widget_manager_->answer_widget_query(request.widget_query_id_, request.data_, std::move(promise));
 }
 
 void Requests::on_request(uint64 id, td_api::answerShippingQuery &request) {
@@ -8991,6 +9488,55 @@ void Requests::on_request(uint64 id, const td_api::processGiftPurchaseOffer &req
   td_->star_gift_manager_->process_gift_offer(MessageId(request.message_id_), !request.accept_, std::move(promise));
 }
 
+void Requests::on_request(uint64 id, td_api::sendGiftOnChainPurchaseOffer &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.gift_name_);
+  CREATE_REQUEST_PROMISE();
+  td_->star_gift_manager_->send_gift_onchain_offer(request.gift_name_, request.gram_amount_, request.duration_,
+                                                   std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::cancelGiftOnChainPurchaseOffer &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->star_gift_manager_->cancel_gift_onchain_offer(MessageId(request.message_id_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::acceptGiftOnChainPurchaseOffer &request) {
+  CHECK_IS_USER();
+  CREATE_REQUEST_PROMISE();
+  td_->star_gift_manager_->accept_gift_onchain_offer(MessageId(request.message_id_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, const td_api::declineGiftOnChainPurchaseOffer &request) {
+  CHECK_IS_USER();
+  CREATE_OK_REQUEST_PROMISE();
+  td_->star_gift_manager_->decline_gift_onchain_offer(MessageId(request.message_id_), std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getGiftOnChainPurchaseTransaction &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.gift_name_);
+  CREATE_REQUEST_PROMISE();
+  TRY_RESULT_PROMISE(promise, owner_dialog_id, get_message_sender_dialog_id(td_, request.owner_id_, true, false));
+  td_->star_gift_manager_->buy_gift_onchain(request.gift_name_, owner_dialog_id, request.gram_amount_,
+                                            std::move(request.text_), request.is_private_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getGiftOnChainListingTransaction &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.gift_name_);
+  CREATE_REQUEST_PROMISE();
+  td_->star_gift_manager_->sell_gift_onchain(request.gift_name_, request.gram_amount_, std::move(promise));
+}
+
+void Requests::on_request(uint64 id, td_api::getGiftOnChainDelistingTransaction &request) {
+  CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.gift_name_);
+  CREATE_REQUEST_PROMISE();
+  td_->star_gift_manager_->cancel_gift_onchain_sale(request.gift_name_, std::move(promise));
+}
+
 void Requests::on_request(uint64 id, td_api::getReceivedGifts &request) {
   CLEAN_INPUT_STRING(request.offset_);
   CREATE_REQUEST_PROMISE();
@@ -9030,13 +9576,13 @@ void Requests::on_request(uint64 id, td_api::getUpgradedGiftValueInfo &request) 
   td_->star_gift_manager_->get_upgraded_gift_value_info(request.name_, std::move(promise));
 }
 
-void Requests::on_request(uint64 id, const td_api::getUpgradedGiftWithdrawalUrl &request) {
+void Requests::on_request(uint64 id, const td_api::getGiftMintingUrl &request) {
   CHECK_IS_USER();
   CREATE_HTTP_URL_REQUEST_PROMISE();
   td_->star_gift_manager_->get_star_gift_withdrawal_url(StarGiftId(request.received_gift_id_), std::move(promise));
 }
 
-void Requests::on_request(uint64 id, const td_api::withdrawUpgradedGift &request) {
+void Requests::on_request(uint64 id, const td_api::mintGift &request) {
   CHECK_IS_USER();
   CREATE_OK_REQUEST_PROMISE();
   td_->star_gift_manager_->withdraw_star_gift(StarGiftId(request.received_gift_id_), request.keep_on_profile_,
@@ -9077,11 +9623,13 @@ void Requests::on_request(uint64 id, td_api::setGiftResalePrice &request) {
 
 void Requests::on_request(uint64 id, td_api::searchGiftsForResale &request) {
   CHECK_IS_USER();
+  CLEAN_INPUT_STRING(request.query_);
   CLEAN_INPUT_STRING(request.offset_);
   CREATE_REQUEST_PROMISE();
-  td_->star_gift_manager_->get_resale_star_gifts(request.gift_id_, request.order_, request.for_crafting_,
-                                                 request.for_stars_, request.attributes_, request.offset_,
-                                                 request.limit_, std::move(promise));
+  td_->star_gift_manager_->get_resale_star_gifts(std::move(request.gift_ids_), request.query_, request.order_,
+                                                 request.reverse_order_, request.for_crafting_, request.for_stars_,
+                                                 request.for_grams_, request.for_fragment_, request.attributes_,
+                                                 request.offset_, request.limit_, std::move(promise));
 }
 
 void Requests::on_request(uint64 id, const td_api::getGiftCollections &request) {
@@ -9779,6 +10327,10 @@ void Requests::on_request(uint64 id, const td_api::getTextEntities &request) {
   UNREACHABLE();
 }
 
+void Requests::on_request(uint64 id, const td_api::getTextEmojiRanges &request) {
+  UNREACHABLE();
+}
+
 void Requests::on_request(uint64 id, const td_api::parseTextEntities &request) {
   UNREACHABLE();
 }
@@ -9938,10 +10490,18 @@ void Requests::on_request(uint64 id, td_api::testCallVectorIntObject &request) {
 }
 
 void Requests::on_request(uint64 id, td_api::testCallVectorString &request) {
+  for (auto &str : request.x_) {
+    CLEAN_INPUT_STRING(str);
+  }
   send_closure(td_actor_, &Td::send_result, id, td_api::make_object<td_api::testVectorString>(std::move(request.x_)));
 }
 
 void Requests::on_request(uint64 id, td_api::testCallVectorStringObject &request) {
+  for (auto &str : request.x_) {
+    if (str != nullptr) {
+      CLEAN_INPUT_STRING(str->value_);
+    }
+  }
   send_closure(td_actor_, &Td::send_result, id,
                td_api::make_object<td_api::testVectorStringObject>(std::move(request.x_)));
 }

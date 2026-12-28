@@ -13,6 +13,7 @@
 #include "td/utils/common.h"
 #include "td/utils/logging.h"
 #include "td/utils/Promise.h"
+#include "td/utils/Slice.h"
 #include "td/utils/Status.h"
 #include "td/utils/tl_storers.h"
 
@@ -30,6 +31,8 @@ Status init_file_db(SqliteDb &db, int32 version) TD_WARN_UNUSED_RESULT;
 class FileDbInterface;
 std::shared_ptr<FileDbInterface> create_file_db(std::shared_ptr<SqliteConnectionSafe> connection,
                                                 int32 scheduler_id = -1) TD_WARN_UNUSED_RESULT;
+
+Status parse_file_data(FileData &file_data, Slice value, bool register_file_sources) TD_WARN_UNUSED_RESULT;
 
 class FileDbInterface {
  public:

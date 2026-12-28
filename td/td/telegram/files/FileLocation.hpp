@@ -332,9 +332,6 @@ template <class ParserT>
 void PartialLocalFileLocation::parse(ParserT &parser) {
   using td::parse;
   parse(file_type_, parser);
-  if (file_type_ < FileType::Thumbnail || file_type_ >= FileType::Size) {
-    return parser.set_error("Invalid type in PartialLocalFileLocation");
-  }
   parse(path_, parser);
   int32 part_size_low;
   parse(part_size_low, parser);
@@ -350,8 +347,9 @@ void PartialLocalFileLocation::parse(ParserT &parser) {
       part_size_ += static_cast<int64>(part_size_high) << 31;
     }
   } else {
-    CHECK(0 <= deprecated_ready_part_count);
-    CHECK(deprecated_ready_part_count <= (1 << 22));
+    if (deprecated_ready_part_count < 0 || deprecated_ready_part_count > (1 << 22)) {
+      return parser.set_error("Invalid ready part count in PartialLocalFileLocation");
+    }
     ready_bitmask_ = Bitmask(Bitmask::Ones{}, deprecated_ready_part_count).encode();
   }
 }
@@ -368,9 +366,6 @@ template <class ParserT>
 void FullLocalFileLocation::parse(ParserT &parser) {
   using td::parse;
   parse(file_type_, parser);
-  if (file_type_ < FileType::Thumbnail || file_type_ >= FileType::Size) {
-    return parser.set_error("Invalid type in FullLocalFileLocation");
-  }
   parse(mtime_nsec_, parser);
   parse(path_, parser);
 }

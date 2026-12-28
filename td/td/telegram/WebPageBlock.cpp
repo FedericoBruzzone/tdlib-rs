@@ -1673,6 +1673,16 @@ class WebPageBlockList final : public WebPageBlock {
     return index_mask;
   }
 
+  const string *get_login_button_url(int64 button_id) const final {
+    for (const auto &item : items) {
+      const auto *url = get_web_page_blocks_login_button_url(item.page_blocks, button_id);
+      if (url != nullptr) {
+        return url;
+      }
+    }
+    return nullptr;
+  }
+
   unique_ptr<WebPageBlock> clone(CloneContext &context) const final {
     auto new_items = transform(items, [&](const Item &item) { return item.clone(context); });
     return td::make_unique<WebPageBlockList>(std::move(new_items), start, is_reversed, type);
@@ -1816,13 +1826,13 @@ class WebPageBlockButtonRow final : public WebPageBlock {
     }
 
     telegram_api::object_ptr<telegram_api::pageButton> get_input_page_button(InputContext &context) const {
-      auto input_button = button.get_input_keyboard_inline_button(context.td_->user_manager_.get());
+      auto input_button = button.get_input_keyboard_inline_button(context.td_);
       return telegram_api::make_object<telegram_api::pageButton>(
           0, text.get_input_rich_text(context), std::move(input_button->type_), style.get_input_rich_button_style());
     }
 
     td_api::object_ptr<td_api::inlineButton> get_inline_button_object(Context *context) const {
-      auto button_object = button.get_inline_keyboard_button_object(context->td_->user_manager_.get());
+      auto button_object = button.get_inline_keyboard_button_object(context->td_);
       return td_api::make_object<td_api::inlineButton>(
           text.get_rich_text_object(context), style.get_button_style_object(), std::move(button_object->type_));
     }
@@ -1903,6 +1913,16 @@ class WebPageBlockButtonRow final : public WebPageBlock {
       index_mask |= button.get_index_mask();
     }
     return index_mask;
+  }
+
+  const string *get_login_button_url(int64 button_id) const final {
+    for (const auto &button : buttons) {
+      const auto *url = button.button.get_login_url(button_id);
+      if (url != nullptr) {
+        return url;
+      }
+    }
+    return WebPageBlock::get_login_button_url(button_id);
   }
 
   unique_ptr<WebPageBlock> clone(CloneContext &context) const final {
@@ -2072,7 +2092,9 @@ class WebPageBlockExpandableBlockQuote final : public WebPageBlock {
   }
 
   td_api::object_ptr<td_api::PageBlock> get_page_block_object(Context *context) const final {
-    return td_api::make_object<td_api::pageBlockExpandableBlockQuote>(text.get_rich_text_object(context),
+    vector<td_api::object_ptr<td_api::PageBlock>> blocks;
+    blocks.push_back(td_api::make_object<td_api::pageBlockParagraph>(text.get_rich_text_object(context)));
+    return td_api::make_object<td_api::pageBlockExpandableBlockQuote>(std::move(blocks),
                                                                       credit.get_rich_text_object(context, true));
   }
 
@@ -2319,7 +2341,7 @@ class WebPageBlockPhoto final : public WebPageBlock {
   }
 
   bool remove_empty_media_blocks() final {
-    return photo.is_empty();
+    return photo.is_bad();
   }
 
   void add_dependencies(Dependencies &dependencies) const final {
@@ -3468,6 +3490,14 @@ class WebPageBlockDetails final : public WebPageBlock {
     return header.get_index_mask() | get_web_page_blocks_index_mask(page_blocks);
   }
 
+  const string *get_login_button_url(int64 button_id) const final {
+    const auto *url = get_web_page_blocks_login_button_url(page_blocks, button_id);
+    if (url != nullptr) {
+      return url;
+    }
+    return WebPageBlock::get_login_button_url(button_id);
+  }
+
   unique_ptr<WebPageBlock> clone(CloneContext &context) const final {
     return td::make_unique<WebPageBlockDetails>(header.clone(context), clone_web_page_blocks(page_blocks, context),
                                                 is_open);
@@ -3511,11 +3541,12 @@ class WebPageBlockDetails final : public WebPageBlock {
 class WebPageBlockBlockQuoteBlocks final : public WebPageBlock {
   vector<unique_ptr<WebPageBlock>> page_blocks;
   RichText caption;
+  bool is_collapsed = false;
 
  public:
   WebPageBlockBlockQuoteBlocks() = default;
-  WebPageBlockBlockQuoteBlocks(vector<unique_ptr<WebPageBlock>> &&page_blocks, RichText &&caption)
-      : page_blocks(std::move(page_blocks)), caption(std::move(caption)) {
+  WebPageBlockBlockQuoteBlocks(vector<unique_ptr<WebPageBlock>> &&page_blocks, RichText &&caption, bool is_collapsed)
+      : page_blocks(std::move(page_blocks)), caption(std::move(caption)), is_collapsed(is_collapsed) {
   }
 
   Type get_type() const final {
@@ -3581,29 +3612,42 @@ class WebPageBlockBlockQuoteBlocks final : public WebPageBlock {
     return get_web_page_blocks_index_mask(page_blocks) | caption.get_index_mask();
   }
 
+  const string *get_login_button_url(int64 button_id) const final {
+    const auto *url = get_web_page_blocks_login_button_url(page_blocks, button_id);
+    if (url != nullptr) {
+      return url;
+    }
+    return WebPageBlock::get_login_button_url(button_id);
+  }
+
   unique_ptr<WebPageBlock> clone(CloneContext &context) const final {
     return td::make_unique<WebPageBlockBlockQuoteBlocks>(clone_web_page_blocks(page_blocks, context),
-                                                         caption.clone(context));
+                                                         caption.clone(context), is_collapsed);
   }
 
   telegram_api::object_ptr<telegram_api::PageBlock> get_input_page_block(InputContext &context) const final {
     return telegram_api::make_object<telegram_api::pageBlockBlockquoteBlocks>(
-        get_input_page_blocks(page_blocks, context), caption.get_input_rich_text(context));
+        0, is_collapsed, get_input_page_blocks(page_blocks, context), caption.get_input_rich_text(context));
   }
 
   td_api::object_ptr<td_api::PageBlock> get_page_block_object(Context *context) const final {
-    return td_api::make_object<td_api::pageBlockBlockQuote>(get_page_blocks_object(page_blocks, context),
-                                                            caption.get_rich_text_object(context, true));
+    auto blocks = get_page_blocks_object(page_blocks, context);
+    auto credit = caption.get_rich_text_object(context, true);
+    if (is_collapsed) {
+      return td_api::make_object<td_api::pageBlockExpandableBlockQuote>(std::move(blocks), std::move(credit));
+    }
+    return td_api::make_object<td_api::pageBlockBlockQuote>(std::move(blocks), std::move(credit));
   }
 
   friend bool operator==(const WebPageBlockBlockQuoteBlocks &lhs, const WebPageBlockBlockQuoteBlocks &rhs) {
-    return lhs.page_blocks == rhs.page_blocks && lhs.caption == rhs.caption;
+    return lhs.page_blocks == rhs.page_blocks && lhs.caption == rhs.caption && lhs.is_collapsed == rhs.is_collapsed;
   }
 
   template <class StorerT>
   void store(StorerT &storer) const {
     using ::td::store;
     BEGIN_STORE_FLAGS();
+    STORE_FLAG(is_collapsed);
     END_STORE_FLAGS();
     store(caption, storer);
     store(page_blocks, storer);
@@ -3613,6 +3657,7 @@ class WebPageBlockBlockQuoteBlocks final : public WebPageBlock {
   void parse(ParserT &parser) {
     using ::td::parse;
     BEGIN_PARSE_FLAGS();
+    PARSE_FLAG(is_collapsed);
     END_PARSE_FLAGS();
     parse(caption, parser);
     parse(page_blocks, parser);
@@ -4388,7 +4433,7 @@ unique_ptr<WebPageBlock> get_web_page_block(Td *td, tl_object_ptr<telegram_api::
       return td::make_unique<WebPageBlockBlockQuoteBlocks>(
           get_web_page_blocks(td, std::move(page_block->blocks_), animations, audios, documents, photos, videos,
                               voice_notes),
-          RichText(std::move(page_block->caption_), documents));
+          RichText(std::move(page_block->caption_), documents), page_block->collapsed_);
     }
     case telegram_api::pageBlockButtonRow::ID: {
       auto page_block = telegram_api::move_object_as<telegram_api::pageBlockButtonRow>(page_block_ptr);
@@ -4460,6 +4505,16 @@ vector<CustomEmojiId> WebPageBlock::get_custom_emoji_ids() const {
   vector<CustomEmojiId> custom_emoji_ids;
   for_each_rich_text(true, [&](const RichText &text) { text.append_custom_emoji_ids(custom_emoji_ids); });
   return custom_emoji_ids;
+}
+
+const string *WebPageBlock::get_login_button_url(int64 button_id) const {
+  const string *result = nullptr;
+  for_each_rich_text(true, [&](const RichText &text) {
+    if (result == nullptr) {
+      result = text.get_login_button_url(button_id);
+    }
+  });
+  return result;
 }
 
 template <class F>
@@ -4556,8 +4611,7 @@ template <class ParserT>
 unique_ptr<WebPageBlock> WebPageBlock::parse(ParserT &parser) {
   Type type;
   td::parse(type, parser);
-  if (static_cast<int32>(type) < 0 || static_cast<int32>(type) >= static_cast<int32>(Type::Size)) {
-    parser.set_error(PSTRING() << "Can't parse unknown BlockType " << static_cast<int32>(type));
+  if (parser.get_error() != nullptr) {
     return nullptr;
   }
   unique_ptr<WebPageBlock> res;
@@ -4697,14 +4751,14 @@ Result<vector<unique_ptr<WebPageBlock>>> get_web_page_blocks(
         auto block = td_api::move_object_as<td_api::inputPageBlockBlockQuote>(input_page_block);
         TRY_RESULT(blocks, get_web_page_blocks(td, dialog_id, std::move(block->blocks_)));
         TRY_RESULT(credit, RichText::get_rich_text(td, std::move(block->credit_)));
-        result.push_back(td::make_unique<WebPageBlockBlockQuoteBlocks>(std::move(blocks), std::move(credit)));
+        result.push_back(td::make_unique<WebPageBlockBlockQuoteBlocks>(std::move(blocks), std::move(credit), false));
         break;
       }
       case td_api::inputPageBlockExpandableBlockQuote::ID: {
         auto block = td_api::move_object_as<td_api::inputPageBlockExpandableBlockQuote>(input_page_block);
-        TRY_RESULT(text, RichText::get_rich_text(td, std::move(block->text_)));
+        TRY_RESULT(blocks, get_web_page_blocks(td, dialog_id, std::move(block->blocks_)));
         TRY_RESULT(credit, RichText::get_rich_text(td, std::move(block->credit_)));
-        result.push_back(td::make_unique<WebPageBlockExpandableBlockQuote>(std::move(text), std::move(credit)));
+        result.push_back(td::make_unique<WebPageBlockBlockQuoteBlocks>(std::move(blocks), std::move(credit), true));
         break;
       }
       case td_api::inputPageBlockPullQuote::ID: {
@@ -4892,6 +4946,17 @@ int32 get_web_page_blocks_index_mask(const vector<unique_ptr<WebPageBlock>> &pag
     index_mask |= page_block->get_index_mask();
   }
   return index_mask;
+}
+
+const string *get_web_page_blocks_login_button_url(const vector<unique_ptr<WebPageBlock>> &page_blocks,
+                                                   int64 button_id) {
+  for (const auto &page_block : page_blocks) {
+    const auto *url = page_block->get_login_button_url(button_id);
+    if (url != nullptr) {
+      return url;
+    }
+  }
+  return nullptr;
 }
 
 vector<unique_ptr<WebPageBlock>> clone_web_page_blocks(const vector<unique_ptr<WebPageBlock>> &page_blocks,

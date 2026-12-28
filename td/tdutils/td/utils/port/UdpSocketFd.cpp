@@ -126,6 +126,7 @@ class UdpSocketFdImpl final : private Iocp::Callback {
     auto lock = lock_.lock();
     if (!pending_errors_.empty()) {
       auto status = pending_errors_.pop();
+      notify_iocp();
       if (!UdpSocketFd::is_critical_read_error(status)) {
         return UdpMessage{{}, {}, std::move(status)};
       }
@@ -147,7 +148,7 @@ class UdpSocketFdImpl final : private Iocp::Callback {
     if (is_send_waiting_) {
       auto lock = lock_.lock();
       is_send_waiting_ = false;
-      notify_iocp_send();
+      notify_iocp();
     }
     return Status::OK();
   }
@@ -222,22 +223,25 @@ class UdpSocketFdImpl final : private Iocp::Callback {
   void loop_send() {
     CHECK(!is_send_active_);
 
-    {
-      auto lock = lock_.lock();
-      if (send_queue_.empty()) {
-        is_send_waiting_ = true;
+    while (true) {
+      {
+        auto lock = lock_.lock();
+        if (send_queue_.empty()) {
+          is_send_waiting_ = true;
+          return;
+        }
+        to_send_ = send_queue_.pop();
+      }
+      std::memset(&send_overlapped_, 0, sizeof(send_overlapped_));
+      WSAMSG message;
+      UdpSocketSendHelper send_helper;
+      send_helper.to_native(to_send_, message);
+      auto status = WSASendMsg(get_native_fd().socket(), &message, 0, nullptr, &send_overlapped_, nullptr);
+      if (status == 0 || check_status("WSASendMsg failed")) {
+        inc_refcnt();
+        is_send_active_ = true;
         return;
       }
-      to_send_ = send_queue_.pop();
-    }
-    std::memset(&send_overlapped_, 0, sizeof(send_overlapped_));
-    WSAMSG message;
-    UdpSocketSendHelper send_helper;
-    send_helper.to_native(to_send_, message);
-    auto status = WSASendMsg(get_native_fd().socket(), &message, 0, nullptr, &send_overlapped_, nullptr);
-    if (status == 0 || check_status("WSASendMsg failed")) {
-      inc_refcnt();
-      is_send_active_ = true;
     }
   }
 
@@ -248,7 +252,14 @@ class UdpSocketFdImpl final : private Iocp::Callback {
       return;
     }
     if (r_size.is_error()) {
-      return on_error(get_socket_pending_error(get_native_fd(), overlapped, r_size.move_as_error()));
+      on_error(get_socket_pending_error(get_native_fd(), overlapped, r_size.move_as_error()));
+      if (overlapped == &send_overlapped_) {
+        is_send_active_ = false;
+        return loop_send();
+      }
+      CHECK(overlapped == &receive_overlapped_);
+      is_receive_active_ = false;
+      return loop_receive();
     }
 
     if (!is_connected_ && overlapped == &receive_overlapped_) {
@@ -261,7 +272,13 @@ class UdpSocketFdImpl final : private Iocp::Callback {
     }
     if (overlapped == nullptr) {
       CHECK(size == 0);
-      return on_send(size);
+      if (!is_receive_active_) {
+        loop_receive();
+      }
+      if (!is_send_active_) {
+        loop_send();
+      }
+      return;
     }
 
     if (overlapped == &receive_overlapped_) {
@@ -309,12 +326,6 @@ class UdpSocketFdImpl final : private Iocp::Callback {
 
   void on_send(size_t size) {
     VLOG(fd) << get_native_fd() << " on send " << size;
-    if (size == 0) {
-      if (is_send_active_) {
-        return;
-      }
-      is_send_active_ = true;
-    }
     CHECK(is_send_active_);
     is_send_active_ = false;
     loop_send();
@@ -339,7 +350,7 @@ class UdpSocketFdImpl final : private Iocp::Callback {
     refcnt_++;
   }
 
-  void notify_iocp_send() {
+  void notify_iocp() {
     inc_refcnt();
     Iocp::get()->post(0, this, nullptr);
   }
@@ -819,7 +830,11 @@ Status UdpSocketFd::flush_send() {
 #endif
 
 bool UdpSocketFd::is_critical_read_error(const Status &status) {
+#if TD_PORT_POSIX
   return status.code() == ENOMEM || status.code() == ENOBUFS;
+#elif TD_PORT_WINDOWS
+  return status.code() == WSA_NOT_ENOUGH_MEMORY || status.code() == WSAENOBUFS;
+#endif
 }
 
 Result<uint32> UdpSocketFd::maximize_snd_buffer(uint32 max_size) {

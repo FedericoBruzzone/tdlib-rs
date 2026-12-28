@@ -14,9 +14,11 @@
 #include "td/telegram/net/NetQuery.h"
 #include "td/telegram/net/NetQueryDispatcher.h"
 #include "td/telegram/net/NetType.h"
+#include "td/telegram/SimBindingManager.h"
 #include "td/telegram/StateManager.h"
 #include "td/telegram/telegram_api.h"
 #include "td/telegram/UniqueId.h"
+#include "td/telegram/UserManager.h"
 
 #include "td/mtproto/DhCallback.h"
 #include "td/mtproto/Handshake.h"
@@ -28,6 +30,7 @@
 
 #include "td/actor/PromiseFuture.h"
 
+#include "td/utils/Action.h"
 #include "td/utils/algorithm.h"
 #include "td/utils/as.h"
 #include "td/utils/format.h"
@@ -58,17 +61,17 @@ class SemaphoreActor final : public Actor {
   explicit SemaphoreActor(size_t capacity) : capacity_(capacity) {
   }
 
-  void execute(Promise<Promise<Unit>> promise) {
+  void execute(Action<void(Promise<Unit>)> action) {
     if (capacity_ == 0) {
-      pending_.push(std::move(promise));
+      pending_.push(std::move(action));
     } else {
-      start(std::move(promise));
+      start(std::move(action));
     }
   }
 
  private:
   size_t capacity_;
-  VectorQueue<Promise<Promise<Unit>>> pending_;
+  VectorQueue<Action<void(Promise<Unit>)>> pending_;
 
   void finish(Result<Unit>) {
     capacity_++;
@@ -77,20 +80,31 @@ class SemaphoreActor final : public Actor {
     }
   }
 
-  void start(Promise<Promise<Unit>> promise) {
+  void start(Action<void(Promise<Unit>)> action) {
     CHECK(capacity_ > 0);
     capacity_--;
-    promise.set_value(promise_send_closure(actor_id(this), &SemaphoreActor::finish));
+    action(promise_send_closure(actor_id(this), &SemaphoreActor::finish));
   }
 };
+
+}  // namespace detail
+
+template <>
+class ActorTraits<detail::SemaphoreActor> {
+ public:
+  static constexpr bool need_context = false;
+  static constexpr bool need_start_up = true;
+};
+
+namespace detail {
 
 struct Semaphore {
   explicit Semaphore(size_t capacity) {
     semaphore_ = create_actor<SemaphoreActor>("Semaphore", capacity).release();
   }
 
-  void execute(Promise<Promise<Unit>> promise) {
-    send_closure(semaphore_, &SemaphoreActor::execute, std::move(promise));
+  void execute(Action<void(Promise<Unit>)> action) {
+    send_closure(semaphore_, &SemaphoreActor::execute, std::move(action));
   }
 
  private:
@@ -152,26 +166,20 @@ class GenAuthKeyActor final : public Actor {
 
   static TD_THREAD_LOCAL Semaphore *semaphore_;
   Semaphore &get_handshake_semaphore() {
-    auto old_context = set_context(std::make_shared<ActorContext>());
-    auto old_tag = set_tag(string());
-    init_thread_local<Semaphore>(semaphore_, 50);
-    set_context(std::move(old_context));
-    set_tag(std::move(old_tag));
+    init_thread_local<Semaphore>(semaphore_, 200);
     return *semaphore_;
   }
 
   void start_up() final {
     // Bug in Android clang and MSVC
     // std::tuple<Result<int>> b(std::forward_as_tuple(Result<int>()));
-    get_handshake_semaphore().execute(promise_send_closure(actor_id(this), &GenAuthKeyActor::do_start_up));
+    get_handshake_semaphore().execute([actor_id = actor_id(this)](Promise<Unit> &&finish_promise) {
+      send_closure(actor_id, &GenAuthKeyActor::do_start_up, std::move(finish_promise));
+    });
   }
 
-  void do_start_up(Result<Promise<Unit>> r_finish_promise) {
-    if (r_finish_promise.is_error()) {
-      LOG(ERROR) << "Unexpected error: " << r_finish_promise.error();
-    } else {
-      finish_promise_ = r_finish_promise.move_as_ok();
-    }
+  void do_start_up(Promise<Unit> &&finish_promise) {
+    finish_promise_ = std::move(finish_promise);
     callback_->request_raw_connection(
         nullptr, PromiseCreator::cancellable_lambda(
                      cancellation_token_source_.get_cancellation_token(),
@@ -934,7 +942,11 @@ void Session::on_message_result_error(mtproto::MessageId message_id, int error_c
 
   // UNAUTHORIZED
   if (error_code == 401 && message != "SESSION_PASSWORD_NEEDED") {
-    if (auth_data_.use_pfs() && message == CSlice("AUTH_KEY_PERM_EMPTY")) {
+    if (message == "SIM_BIND_REQUIRED") {
+      // the session remains authorized, but can't be used until the SIM card is verified
+      error_code = 400;
+      send_closure(G()->sim_binding_manager(), &SimBindingManager::on_sim_bind_required_error);
+    } else if (auth_data_.use_pfs() && message == Slice("AUTH_KEY_PERM_EMPTY")) {
       LOG(INFO) << "Receive AUTH_KEY_PERM_EMPTY in session " << auth_data_.get_session_id() << " for auth key "
                 << auth_data_.get_tmp_auth_key().id();
       // temporary key can be dropped any time
@@ -967,6 +979,9 @@ void Session::on_message_result_error(mtproto::MessageId message_id, int error_c
         on_session_failed(Status::OK());
       }
     }
+  }
+  if (error_code == 420 && message == "FROZEN_METHOD_INVALID") {
+    send_closure(G()->user_manager(), &UserManager::on_frozen_method_invalid_error);
   }
   if (error_code == 400 && (message == "CONNECTION_NOT_INITED" || message == "CONNECTION_LAYER_INVALID")) {
     LOG(WARNING) << "Receive " << message;
@@ -1466,7 +1481,9 @@ void Session::create_gen_auth_key_actor(HandshakeId handshake_id) {
 
   info.actor_ = create_actor<detail::GenAuthKeyActor>(
       PSLICE() << get_name() << "::GenAuthKey", get_name(), std::move(info.handshake_),
-      td::make_unique<AuthKeyHandshakeContext>(DhCache::instance(), shared_auth_data_->public_rsa_key()),
+      // primes received from CDN DCs must not be persisted
+      td::make_unique<AuthKeyHandshakeContext>(is_cdn_ ? DhCache::read_only_instance() : DhCache::instance(),
+                                               shared_auth_data_->public_rsa_key()),
       PromiseCreator::lambda(
           [actor_id = actor_id(this), guard = callback_](Result<unique_ptr<mtproto::RawConnection>> r_connection) {
             if (r_connection.is_error()) {

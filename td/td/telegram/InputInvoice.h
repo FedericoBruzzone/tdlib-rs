@@ -9,6 +9,7 @@
 #include "td/telegram/DialogId.h"
 #include "td/telegram/files/FileId.h"
 #include "td/telegram/LabeledPricePart.h"
+#include "td/telegram/MessageCover.h"
 #include "td/telegram/MessageEntity.h"
 #include "td/telegram/MessageExtendedMedia.h"
 #include "td/telegram/MessageId.h"
@@ -21,6 +22,8 @@
 #include "td/utils/StringBuilder.h"
 
 namespace td {
+
+class MessageContent;
 
 class Td;
 
@@ -91,6 +94,9 @@ class InputInvoice {
       Td *td, telegram_api::object_ptr<telegram_api::InputFile> input_file,
       telegram_api::object_ptr<telegram_api::InputFile> input_thumbnail) const;
 
+  tl_object_ptr<telegram_api::inputMediaInvoice> get_input_media_invoice(
+      Td *td, telegram_api::object_ptr<telegram_api::InputMedia> &&extended_media) const;
+
   tl_object_ptr<telegram_api::inputBotInlineMessageMediaInvoice> get_input_bot_inline_message_media_invoice(
       tl_object_ptr<telegram_api::ReplyMarkup> &&reply_markup, Td *td) const;
 
@@ -108,9 +114,13 @@ class InputInvoice {
 
   int32 get_duration(const Td *td) const;
 
+  vector<unique_ptr<MessageContent>> get_individual_message_contents() const;
+
   FileId get_any_file_id() const;
 
   FileId get_thumbnail_file_id(const Td *td) const;
+
+  MessageCover get_need_to_upload_cover(const Td *td) const;
 
   void update_from(const InputInvoice &old_input_invoice);
 

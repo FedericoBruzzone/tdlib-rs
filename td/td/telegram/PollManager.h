@@ -220,8 +220,6 @@ class PollManager final : public Actor {
 
   bool have_poll(PollId poll_id) const;
 
-  bool have_poll_force(PollId poll_id);
-
   const Poll *get_poll(PollId poll_id) const;
 
   const Poll *get_poll(PollId poll_id);
@@ -251,6 +249,10 @@ class PollManager final : public Actor {
   void on_online();
 
   Poll *get_poll_force(PollId poll_id);
+
+  static bool need_base64_poll_option_ids(const Poll *poll);
+
+  static const PollOption *get_poll_option(const Poll *poll, const string &option_id);
 
   bool can_delete_poll_option(const Poll *poll, const PollOption *option, MessageId message_id, bool is_forward,
                               bool is_outgoing);

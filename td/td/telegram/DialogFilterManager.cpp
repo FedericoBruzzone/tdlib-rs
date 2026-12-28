@@ -14,6 +14,7 @@
 #include "td/telegram/DialogFilterInviteLink.h"
 #include "td/telegram/DialogManager.h"
 #include "td/telegram/DialogParticipantManager.h"
+#include "td/telegram/ForumTopicManager.h"
 #include "td/telegram/Global.h"
 #include "td/telegram/LinkManager.h"
 #include "td/telegram/logevent/LogEvent.h"
@@ -517,6 +518,7 @@ class GetDialogsQuery final : public Td::ResultHandler {
 
     td_->user_manager_->on_get_users(std::move(result->users_), "GetDialogsQuery");
     td_->chat_manager_->on_get_chats(std::move(result->chats_), "GetDialogsQuery");
+    td_->forum_topic_manager_->on_get_forum_topic_infos(DialogId(), std::move(result->topics_), "GetDialogsQuery");
     td_->messages_manager_->on_get_dialogs(FolderId(), std::move(result->dialogs_), -1, std::move(result->messages_),
                                            std::move(promise_));
   }
@@ -766,7 +768,7 @@ bool DialogFilterManager::is_dialog_pinned(DialogFilterId dialog_filter_id, Dial
   return dialog_filter != nullptr && dialog_filter->is_dialog_pinned(dialog_id);
 }
 
-const vector<InputDialogId> &DialogFilterManager::get_pinned_input_dialog_ids(DialogFilterId dialog_filter_id) const {
+vector<InputDialogId> DialogFilterManager::get_pinned_input_dialog_ids(DialogFilterId dialog_filter_id) const {
   auto *dialog_filter = get_dialog_filter(dialog_filter_id);
   CHECK(dialog_filter != nullptr);
   return dialog_filter->get_pinned_input_dialog_ids();
@@ -862,8 +864,10 @@ td_api::object_ptr<td_api::chatFolder> DialogFilterManager::get_chat_folder_obje
       unknown_dialog_ids.push_back(dialog_id);
       left_dialog_ids.push_back(dialog_id);
     } else {
-      // possible if the chat folder has just been edited from another device
-      LOG(ERROR) << "Can't find " << dialog_id << " from " << dialog_filter_id;
+      if (!DialogFilter::is_community_dialog_id(dialog_id)) {
+        // possible if the chat folder has just been edited from another device
+        LOG(ERROR) << "Can't find " << dialog_id << " from " << dialog_filter_id;
+      }
       unknown_dialog_ids.push_back(dialog_id);
     }
   });
@@ -972,7 +976,8 @@ void DialogFilterManager::load_dialog_filter(const DialogFilter *dialog_filter, 
   CHECK(!td_->auth_manager_->is_bot());
   vector<InputDialogId> needed_dialog_ids;
   dialog_filter->for_each_dialog([&](const InputDialogId &input_dialog_id) {
-    if (!td_->messages_manager_->have_dialog(input_dialog_id.get_dialog_id())) {
+    auto dialog_id = input_dialog_id.get_dialog_id();
+    if (!td_->messages_manager_->have_dialog(dialog_id) && !DialogFilter::is_community_dialog_id(dialog_id)) {
       needed_dialog_ids.push_back(input_dialog_id);
     }
   });
@@ -1051,6 +1056,40 @@ void DialogFilterManager::on_load_dialog_filter_dialogs(DialogFilterId dialog_fi
 
 void DialogFilterManager::load_input_dialog(const InputDialogId &input_dialog_id, Promise<Unit> &&promise) {
   td_->create_handler<GetDialogsQuery>(std::move(promise))->send({input_dialog_id});
+}
+
+void DialogFilterManager::remove_community_from_dialog_filters(CommunityId community_id) {
+  if (td_->auth_manager_->is_bot() || !is_update_chat_folders_sent_) {
+    return;
+  }
+
+  auto dialog_id = community_id.get_fake_dialog_id();
+  bool is_server_changed = false;
+  for (auto &dialog_filter : server_dialog_filters_) {
+    // the community must have been removed on the server too
+    if (dialog_filter->is_dialog_included(dialog_id)) {
+      dialog_filter->remove_dialog_id(dialog_id);
+      is_server_changed = true;
+    }
+  }
+
+  vector<DialogFilterId> dialog_filter_ids;
+  for (const auto &dialog_filter : dialog_filters_) {
+    if (dialog_filter->is_dialog_included(dialog_id)) {
+      dialog_filter_ids.push_back(dialog_filter->get_dialog_filter_id());
+    }
+  }
+  for (auto dialog_filter_id : dialog_filter_ids) {
+    auto dialog_filter = get_dialog_filter(dialog_filter_id);
+    CHECK(dialog_filter != nullptr);
+    delete_dialogs_from_filter(dialog_filter, {dialog_id}, "remove_community_from_dialog_filters");
+  }
+  if (is_server_changed && dialog_filter_ids.empty()) {
+    save_dialog_filters();
+    if (need_synchronize_dialog_filters()) {
+      synchronize_dialog_filters();
+    }
+  }
 }
 
 void DialogFilterManager::delete_dialogs_from_filter(const DialogFilter *dialog_filter, vector<DialogId> &&dialog_ids,
@@ -1481,7 +1520,9 @@ void DialogFilterManager::synchronize_dialog_filters() {
             << DialogFilter::get_dialog_filter_ids(dialog_filters_, main_dialog_list_position_) << " and server "
             << DialogFilter::get_dialog_filter_ids(server_dialog_filters_, server_main_dialog_list_position_);
   for (const auto &server_dialog_filter : server_dialog_filters_) {
-    if (get_dialog_filter(server_dialog_filter->get_dialog_filter_id()) == nullptr) {
+    auto dialog_filter = get_dialog_filter(server_dialog_filter->get_dialog_filter_id());
+    if (dialog_filter == nullptr || dialog_filter->is_empty(true)) {
+      // the folder was deleted or contains only secret chats now
       return delete_dialog_filter_on_server(server_dialog_filter->get_dialog_filter_id(),
                                             server_dialog_filter->is_shareable());
     }
@@ -1586,6 +1627,7 @@ void DialogFilterManager::edit_dialog_filter(DialogFilterId dialog_filter_id,
     return promise.set_error(400, "Can't convert a shareable folder to a non-shareable");
   }
   new_dialog_filter->update_from(*old_dialog_filter);
+  TRY_STATUS_PROMISE(promise, new_dialog_filter->check_limits());  // hidden communities could have been added
   auto chat_folder_info = new_dialog_filter->get_chat_folder_info_object();
 
   if (*new_dialog_filter == *old_dialog_filter) {
@@ -1669,7 +1711,7 @@ void DialogFilterManager::delete_dialog_filter(DialogFilterId dialog_filter_id, 
   }
   for (auto &leave_dialog_id : leave_dialog_ids) {
     if (!dialog_filter->is_dialog_included(leave_dialog_id)) {
-      return promise.set_error(400, "The chat doesn't included in the folder");
+      return promise.set_error(400, "The chat isn't included in the folder");
     }
   }
   if (!leave_dialog_ids.empty()) {
@@ -1962,7 +2004,7 @@ void DialogFilterManager::save_dialog_filters() {
             << " and local chat folders "
             << DialogFilter::get_dialog_filter_ids(dialog_filters_, main_dialog_list_position_);
 
-  G()->td_db()->get_binlog_pmc()->set("dialog_filters", log_event_store(log_event).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set("dialog_filters", log_event_store(log_event, false).as_slice().str());
 }
 
 void DialogFilterManager::get_dialogs_for_dialog_filter_invite_link(

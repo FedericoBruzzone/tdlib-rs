@@ -14,6 +14,7 @@
 #include "td/telegram/MessageId.h"
 #include "td/telegram/MessageSender.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/ReactionManager.h"
 #include "td/telegram/StarManager.h"
 #include "td/telegram/Td.h"
@@ -480,15 +481,17 @@ td_api::object_ptr<td_api::messageReaction> MessageReaction::get_message_reactio
 bool operator==(const MessageReaction &lhs, const MessageReaction &rhs) {
   return lhs.reaction_type_ == rhs.reaction_type_ && lhs.choose_count_ == rhs.choose_count_ &&
          lhs.is_chosen_ == rhs.is_chosen_ && lhs.my_recent_chooser_dialog_id_ == rhs.my_recent_chooser_dialog_id_ &&
-         lhs.recent_chooser_dialog_ids_ == rhs.recent_chooser_dialog_ids_;
+         lhs.recent_chooser_dialog_ids_ == rhs.recent_chooser_dialog_ids_ &&
+         lhs.recent_chooser_min_channels_ == rhs.recent_chooser_min_channels_;
 }
 
-StringBuilder &operator<<(StringBuilder &string_builder, const MessageReaction &reaction) {
-  string_builder << '[' << reaction.reaction_type_ << (reaction.is_chosen_ ? " X " : " x ") << reaction.choose_count_;
-  if (!reaction.recent_chooser_dialog_ids_.empty()) {
-    string_builder << " by " << reaction.recent_chooser_dialog_ids_;
-    if (reaction.my_recent_chooser_dialog_id_.is_valid()) {
-      string_builder << " and my " << reaction.my_recent_chooser_dialog_id_;
+StringBuilder &operator<<(StringBuilder &string_builder, const MessageReaction &message_reaction) {
+  string_builder << '[' << message_reaction.reaction_type_ << (message_reaction.is_chosen_ ? " X " : " x ")
+                 << message_reaction.choose_count_;
+  if (!message_reaction.recent_chooser_dialog_ids_.empty()) {
+    string_builder << " by " << message_reaction.recent_chooser_dialog_ids_;
+    if (message_reaction.my_recent_chooser_dialog_id_.is_valid()) {
+      string_builder << " and my " << message_reaction.my_recent_chooser_dialog_id_;
     }
   }
   return string_builder << ']';
@@ -652,9 +655,9 @@ void MessageReactions::update_from(const MessageReactions &old_reactions, Dialog
         auto *reaction = get_reaction(old_reaction.get_reaction_type());
         if (reaction != nullptr) {
           reaction->update_from(old_reaction);
+        } else {
+          td::remove(chosen_reaction_order_, old_reaction.get_reaction_type());
         }
-      } else {
-        td::remove(chosen_reaction_order_, old_reaction.get_reaction_type());
       }
     }
     unread_reactions_ = old_reactions.unread_reactions_;
@@ -1172,13 +1175,8 @@ void get_message_added_reactions(Td *td, MessageFullId message_full_id, Reaction
     return promise.set_value(td_api::make_object<td_api::addedReactions>(0, Auto(), string()));
   }
 
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
   static constexpr int32 MAX_GET_ADDED_REACTIONS = 100;  // server-side limit
-  if (limit > MAX_GET_ADDED_REACTIONS) {
-    limit = MAX_GET_ADDED_REACTIONS;
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false, MAX_GET_ADDED_REACTIONS, true));
 
   td->create_handler<GetMessageReactionsListQuery>(std::move(promise))
       ->send(message_full_id, std::move(reaction_type), std::move(offset), limit);

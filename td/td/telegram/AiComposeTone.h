@@ -21,7 +21,7 @@ class Dependencies;
 class Td;
 
 class AiComposeTone {
-  enum class Type : int32 { Default, Custom };
+  enum class Type : int32 { Default, Custom, Size };
   Type type_ = Type::Default;
   string slug_;
   CustomEmojiId custom_emoji_id_;
@@ -46,6 +46,14 @@ class AiComposeTone {
 
   bool has_name(const string &name) const {
     return name == slug_;
+  }
+
+  bool has_id(int64 id) const {
+    return type_ == Type::Custom && id_ == id;
+  }
+
+  const string &get_name() const {
+    return slug_;
   }
 
   telegram_api::object_ptr<telegram_api::InputAiComposeTone> get_input_ai_compose_tone() const;
@@ -82,8 +90,10 @@ class AiComposeTones {
     return hash_;
   }
 
-  Result<telegram_api::object_ptr<telegram_api::InputAiComposeTone>> get_input_ai_compose_tone(
-      const string &name) const;
+  Result<telegram_api::object_ptr<telegram_api::InputAiComposeTone>> get_input_ai_compose_tone(const string &name,
+                                                                                               bool allow_empty) const;
+
+  string get_tone_name(int64 tone_id) const;
 
   void add_dependencies(Dependencies &dependencies) const;
 

@@ -21,6 +21,7 @@
 #include "td/telegram/MessageId.h"
 #include "td/telegram/MessageSender.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/OnlineManager.h"
 #include "td/telegram/OptionManager.h"
 #include "td/telegram/PasswordManager.h"
@@ -46,6 +47,7 @@
 #include "td/utils/Status.h"
 
 #include <algorithm>
+#include <type_traits>
 
 namespace td {
 
@@ -378,8 +380,9 @@ class GetGiftAuctionBidPaymentFormQuery final : public Td::ResultHandler {
             return promise_.set_error(500, "Receive invalid payment form");
           }
         }
+        // only the difference with the previous bid is paid
         td_->create_handler<PutGiftAuctionBidQuery>(std::move(promise_))
-            ->send(std::move(send_input_invoice_), payment_form->form_id_, star_count_);
+            ->send(std::move(send_input_invoice_), payment_form->form_id_, star_count_ - old_star_count_);
         break;
       }
       default:
@@ -560,7 +563,6 @@ class DeleteStarGiftQuery final : public Td::ResultHandler {
 class SaveStarGiftQuery final : public Td::ResultHandler {
   Promise<Unit> promise_;
   DialogId dialog_id_;
-  bool is_saved_;
 
  public:
   explicit SaveStarGiftQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
@@ -568,7 +570,6 @@ class SaveStarGiftQuery final : public Td::ResultHandler {
 
   void send(StarGiftId star_gift_id, bool is_saved) {
     dialog_id_ = star_gift_id.get_dialog_id(td_);
-    is_saved_ = is_saved;
     send_query(G()->net_query_creator().create(
         telegram_api::payments_saveStarGift(0, !is_saved, star_gift_id.get_input_saved_star_gift(td_)),
         {{dialog_id_}}));
@@ -1568,8 +1569,8 @@ class GetGiftResalePaymentFormQuery final : public Td::ResultHandler {
                               : StarGiftResalePrice(telegram_api::make_object<telegram_api::starsAmount>(amount, 0));
         if (amount > expected_amount) {
           td_->star_manager_->add_pending_owned_amount(price_, 1, false);
-          return promise_.set_value(
-              td_api::make_object<td_api::giftResaleResultPriceIncreased>(real_price.get_gift_resale_price_object()));
+          return promise_.set_value(td_api::make_object<td_api::giftResaleResultPriceIncreased>(
+              real_price.get_gift_resale_price_object(td_)));
         }
         if (amount != expected_amount) {
           td_->star_manager_->add_pending_owned_amount(price_, 1, false);
@@ -1667,6 +1668,210 @@ class ResolveStarGiftOfferQuery final : public Td::ResultHandler {
     auto ptr = result_ptr.move_as_ok();
     LOG(INFO) << "Receive result for ResolveStarGiftOfferQuery: " << to_string(ptr);
     td_->updates_manager_->on_get_updates(std::move(ptr), std::move(promise_));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class SendStarGiftOnchainOfferQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> promise_;
+
+ public:
+  explicit SendStarGiftOnchainOfferQuery(
+      Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(const string &slug, int64 amount, int32 duration) {
+    send_query(G()->net_query_creator().create(
+        telegram_api::payments_sendStarGiftOnchainOffer(slug, amount, duration, Random::secure_int64())));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_sendStarGiftOnchainOffer>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for SendStarGiftOnchainOfferQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_purchase_offer_transaction_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class CancelStarGiftOnchainOfferQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> promise_;
+
+ public:
+  explicit CancelStarGiftOnchainOfferQuery(
+      Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(MessageId message_id) {
+    send_query(G()->net_query_creator().create(
+        telegram_api::payments_cancelStarGiftOnchainOffer(message_id.get_server_message_id().get())));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_cancelStarGiftOnchainOffer>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for CancelStarGiftOnchainOfferQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_purchase_offer_transaction_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class AcceptStarGiftOnchainOfferQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> promise_;
+
+ public:
+  explicit AcceptStarGiftOnchainOfferQuery(
+      Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(MessageId message_id) {
+    send_query(G()->net_query_creator().create(
+        telegram_api::payments_acceptStarGiftOnchainOffer(message_id.get_server_message_id().get())));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_acceptStarGiftOnchainOffer>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for AcceptStarGiftOnchainOfferQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_purchase_offer_transaction_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class DeclineStarGiftOnchainOfferQuery final : public Td::ResultHandler {
+  Promise<Unit> promise_;
+
+ public:
+  explicit DeclineStarGiftOnchainOfferQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
+  }
+
+  void send(MessageId message_id) {
+    send_query(G()->net_query_creator().create(
+        telegram_api::payments_declineStarGiftOnchainOffer(message_id.get_server_message_id().get())));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_declineStarGiftOnchainOffer>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for DeclineStarGiftOnchainOfferQuery: " << to_string(ptr);
+    td_->updates_manager_->on_get_updates(std::move(ptr), std::move(promise_));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class BuyStarGiftOnchainQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> promise_;
+
+ public:
+  explicit BuyStarGiftOnchainQuery(Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(const string &slug, int64 expected_amount, telegram_api::object_ptr<telegram_api::InputPeer> &&input_peer,
+            telegram_api::object_ptr<telegram_api::textWithEntities> &&message, bool show_name) {
+    send_query(G()->net_query_creator().create(telegram_api::payments_buyStarGiftOnchain(
+        0, show_name, slug, expected_amount, std::move(input_peer), std::move(message))));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_buyStarGiftOnchain>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for BuyStarGiftOnchainQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_sale_transaction_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class UpdateStarGiftOnchainPriceQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> promise_;
+
+ public:
+  explicit UpdateStarGiftOnchainPriceQuery(Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(const string &slug, int64 amount) {
+    send_query(G()->net_query_creator().create(telegram_api::payments_updateStarGiftOnchainPrice(slug, amount)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_updateStarGiftOnchainPrice>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for UpdateStarGiftOnchainPriceQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_sale_transaction_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class CancelStarGiftOnchainSaleQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> promise_;
+
+ public:
+  explicit CancelStarGiftOnchainSaleQuery(Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(const string &slug) {
+    send_query(G()->net_query_creator().create(telegram_api::payments_cancelStarGiftOnchainSale(slug)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_cancelStarGiftOnchainSale>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for CancelStarGiftOnchainSaleQuery: " << to_string(ptr);
+    promise_.set_value(StarGiftManager::get_gift_onchain_sale_transaction_object(std::move(ptr)));
   }
 
   void on_error(Status status) final {
@@ -1795,6 +2000,9 @@ class GetSavedStarGiftQuery final : public Td::ResultHandler {
     auto ptr = result_ptr.move_as_ok();
     LOG(INFO) << "Receive result for GetSavedStarGiftQuery: " << to_string(ptr);
 
+    td_->user_manager_->on_get_users(std::move(ptr->users_), "GetSavedStarGiftQuery");
+    td_->chat_manager_->on_get_chats(std::move(ptr->chats_), "GetSavedStarGiftQuery");
+
     for (auto &gift : ptr->gifts_) {
       UserStarGift user_gift(td_, std::move(gift), dialog_id_);
       if (!user_gift.is_valid()) {
@@ -1867,7 +2075,6 @@ class GetCraftStarGiftsQuery final : public Td::ResultHandler {
       }
       probabilities.push_back(td_api::make_object<td_api::attributeCraftPersistenceProbability>(std::move(numbers)));
     }
-    LOG(ERROR) << to_string(probabilities);
     promise_.set_value(td_api::make_object<td_api::giftsForCrafting>(total_count, std::move(gifts),
                                                                      std::move(probabilities), ptr->next_offset_));
   }
@@ -2060,7 +2267,7 @@ class WithdrawStarGiftQuery final : public Td::ResultHandler {
 
     bool result = result_ptr.move_as_ok();
     if (!result) {
-      return on_error(Status::Error(500, "Internal Server Error: failed to withdraw the gift"));
+      return on_error(Status::Error(500, "Internal Server Error: failed to mint the gift"));
     }
     promise_.set_value(Unit());
   }
@@ -2111,20 +2318,40 @@ class GetResaleStarGiftsQuery final : public Td::ResultHandler {
       : promise_(std::move(promise)) {
   }
 
-  void send(int64 gift_id, const td_api::object_ptr<td_api::GiftForResaleOrder> &order, bool for_craft, bool for_stars,
-            const vector<StarGiftAttributeId> &attribute_ids, const string &offset, int32 limit) {
-    int32 flags = 0;
+  void send(const vector<int64> &gift_ids, const string &query,
+            const td_api::object_ptr<td_api::GiftForResaleOrder> &order, bool reverse_order, bool for_craft,
+            bool for_stars, bool for_ton, bool for_fragment, const vector<StarGiftAttributeId> &attribute_ids,
+            const string &offset, int32 limit) {
     auto order_id = order->get_id();
+    auto sort_by_price = order_id == td_api::giftForResaleOrderPrice::ID;
+    auto sort_by_num = order_id == td_api::giftForResaleOrderNumber::ID;
     auto attributes = StarGiftAttributeId::get_input_star_gift_attribute_ids_object(attribute_ids);
-    if (offset.empty() && attributes.empty()) {
-      flags |= telegram_api::payments_getResaleStarGifts::ATTRIBUTES_HASH_MASK;
+    if (gift_ids.size() != 1u || !query.empty() || reverse_order) {
+      if (for_craft || for_fragment) {
+        return on_error(Status::Error(
+            400, "Can't search for gifts for crafting or sold on Fragment with the specified parameters"));
+      }
+      int32 flags = 0;
+      if (offset.empty() && attributes.empty()) {
+        flags |= telegram_api::payments_getResaleStarGiftsMerged::ATTRIBUTES_HASH_MASK;
+      }
+      send_query(G()->net_query_creator().create(telegram_api::payments_getResaleStarGiftsMerged(
+          flags, sort_by_price, sort_by_num, reverse_order, for_stars, for_ton, 0, vector<int64>(gift_ids),
+          std::move(attributes), query, offset, limit)));
+    } else {
+      int32 flags = 0;
+      if (offset.empty() && attributes.empty()) {
+        flags |= telegram_api::payments_getResaleStarGifts::ATTRIBUTES_HASH_MASK;
+      }
+      send_query(G()->net_query_creator().create(telegram_api::payments_getResaleStarGifts(
+          flags, sort_by_price, sort_by_num, for_craft, for_stars, for_ton, for_fragment, 0, gift_ids[0],
+          std::move(attributes), offset, limit)));
     }
-    send_query(G()->net_query_creator().create(telegram_api::payments_getResaleStarGifts(
-        flags, order_id == td_api::giftForResaleOrderPrice::ID, order_id == td_api::giftForResaleOrderNumber::ID,
-        for_craft, for_stars, 0, gift_id, std::move(attributes), offset, limit)));
   }
 
   void on_result(BufferSlice packet) final {
+    static_assert(std::is_same<telegram_api::payments_getResaleStarGifts::ReturnType,
+                               telegram_api::payments_getResaleStarGiftsMerged::ReturnType>::value);
     auto result_ptr = fetch_result<telegram_api::payments_getResaleStarGifts>(packet);
     if (result_ptr.is_error()) {
       return on_error(result_ptr.move_as_error());
@@ -2148,6 +2375,9 @@ class GetResaleStarGiftsQuery final : public Td::ResultHandler {
         continue;
       }
       gifts.push_back(star_gift.get_gift_for_resale_object(td_));
+    }
+    if (ptr->attributes_.empty()) {
+      ptr->counters_.clear();
     }
     FlatHashMap<StarGiftAttributeId, int32, StarGiftAttributeIdHash> counters;
     for (auto &counter : ptr->counters_) {
@@ -2606,8 +2836,7 @@ const StarGiftManager::AuctionInfo *StarGiftManager::get_auction_info(
     is_changed = true;
   }
   auto new_state = StarGiftAuctionState(state);
-  if (!new_state.is_not_modified() && new_state.get_version() >= info.state_.get_version() &&
-      new_state != info.state_) {
+  if (!new_state.is_not_modified() && new_state.get_order() >= info.state_.get_order() && new_state != info.state_) {
     info.state_ = std::move(new_state);
     is_changed = true;
   }
@@ -2625,15 +2854,23 @@ const StarGiftManager::AuctionInfo *StarGiftManager::get_auction_info(
 void StarGiftManager::reload_gift_auction_state(
     telegram_api::object_ptr<telegram_api::InputStarGiftAuction> &&input_auction, int32 version,
     Promise<td_api::object_ptr<td_api::giftAuctionState>> &&promise) {
+  bool is_gift_id_known = false;
+  int64 gift_id = 0;
+  if (input_auction->get_id() == telegram_api::inputStarGiftAuction::ID) {
+    is_gift_id_known = true;
+    gift_id = static_cast<const telegram_api::inputStarGiftAuction *>(input_auction.get())->gift_id_;
+  }
   auto query_promise = PromiseCreator::lambda(
-      [actor_id = actor_id(this), promise = std::move(promise)](
+      [actor_id = actor_id(this), is_gift_id_known, gift_id, promise = std::move(promise)](
           Result<telegram_api::object_ptr<telegram_api::payments_starGiftAuctionState>> r_state) mutable {
-        send_closure(actor_id, &StarGiftManager::on_get_auction_state, std::move(r_state), std::move(promise));
+        send_closure(actor_id, &StarGiftManager::on_get_auction_state, is_gift_id_known, gift_id, std::move(r_state),
+                     std::move(promise));
       });
   td_->create_handler<GetStarGiftAuctionStateQuery>(std::move(query_promise))->send(std::move(input_auction), version);
 }
 
 void StarGiftManager::on_get_auction_state(
+    bool is_gift_id_known, int64 expected_gift_id,
     Result<telegram_api::object_ptr<telegram_api::payments_starGiftAuctionState>> r_state,
     Promise<td_api::object_ptr<td_api::giftAuctionState>> &&promise) {
   TRY_STATUS_PROMISE(promise, G()->close_status());
@@ -2651,6 +2888,10 @@ void StarGiftManager::on_get_auction_state(
   }
 
   auto gift_id = info->gift_.get_id();
+  if (is_gift_id_known && gift_id != expected_gift_id) {
+    LOG(ERROR) << "Receive auction state for gift " << gift_id << " instead of " << expected_gift_id;
+    return promise.set_error(500, "Receive invalid response");
+  }
   if (gift_auction_infos_.count(gift_id) > 0) {
     reload_gift_auction_timeout_.set_timeout_in(gift_id, state->timeout_);
   }
@@ -2672,7 +2913,7 @@ void StarGiftManager::on_update_gift_auction_state(
     LOG(ERROR) << "Receive " << to_string(state);
     return;
   }
-  if (new_state.get_version() <= info.state_.get_version() || new_state == info.state_) {
+  if (new_state.get_order() <= info.state_.get_order() || new_state == info.state_) {
     return;
   }
   info.state_ = std::move(new_state);
@@ -2755,6 +2996,8 @@ void StarGiftManager::on_get_active_gift_auctions(
       if (active_gift_auctions_ != new_active_auctions) {
         active_gift_auctions_ = std::move(new_active_auctions);
         send_update_active_gift_auctions();
+      } else if (!active_gift_auctions_.empty()) {
+        schedule_active_gift_auctions_reload();
       }
       break;
     }
@@ -2806,6 +3049,11 @@ void StarGiftManager::send_update_gift_auction_state(const AuctionInfo &info) {
                td_api::make_object<td_api::updateGiftAuctionState>(get_gift_auction_state_object(info)));
 }
 
+td_api::object_ptr<td_api::updateActiveGiftAuctions> StarGiftManager::get_update_active_gift_auctions_object() const {
+  return td_api::make_object<td_api::updateActiveGiftAuctions>(transform(
+      active_gift_auctions_, [this](const AuctionInfo &info) { return get_gift_auction_state_object(info); }));
+}
+
 void StarGiftManager::send_update_active_gift_auctions() {
   if (td_->auth_manager_->is_bot()) {
     return;
@@ -2813,10 +3061,17 @@ void StarGiftManager::send_update_active_gift_auctions() {
   if (!active_gift_auctions_.empty()) {
     schedule_active_gift_auctions_reload();
   }
-  send_closure(
-      G()->td(), &Td::send_update,
-      td_api::make_object<td_api::updateActiveGiftAuctions>(transform(
-          active_gift_auctions_, [this](const AuctionInfo &info) { return get_gift_auction_state_object(info); })));
+  send_closure(G()->td(), &Td::send_update, get_update_active_gift_auctions_object());
+}
+
+void StarGiftManager::get_current_state(vector<td_api::object_ptr<td_api::Update>> &updates) const {
+  if (!td_->auth_manager_->is_authorized() || td_->auth_manager_->is_bot()) {
+    return;
+  }
+
+  if (!active_gift_auctions_.empty()) {
+    updates.push_back(get_update_active_gift_auctions_object());
+  }
 }
 
 void StarGiftManager::open_gift_auction(int64 gift_id, bool is_recursive, Promise<Unit> &&promise) {
@@ -3111,7 +3366,37 @@ void StarGiftManager::buy_gift_upgrade(DialogId dialog_id, const string &prepaid
 void StarGiftManager::craft_gift(const vector<StarGiftId> &star_gift_ids,
                                  Promise<td_api::object_ptr<td_api::CraftGiftResult>> &&promise) {
   TRY_STATUS_PROMISE(promise, check_star_gift_ids(star_gift_ids, td_->dialog_manager_->get_my_dialog_id()));
-  td_->create_handler<CraftStarGiftQuery>(std::move(promise))->send(star_gift_ids);
+  auto query_promise = PromiseCreator::lambda(
+      [actor_id = actor_id(this), used_gift_count = narrow_cast<int32>(star_gift_ids.size()),
+       promise = std::move(promise)](Result<td_api::object_ptr<td_api::CraftGiftResult>> &&result) mutable {
+        if (result.is_error()) {
+          return promise.set_error(result.move_as_error());
+        }
+        send_closure(actor_id, &StarGiftManager::on_gift_crafted, used_gift_count, result.move_as_ok(),
+                     std::move(promise));
+      });
+  td_->create_handler<CraftStarGiftQuery>(std::move(query_promise))->send(star_gift_ids);
+}
+
+void StarGiftManager::on_gift_crafted(int32 used_gift_count, td_api::object_ptr<td_api::CraftGiftResult> &&result,
+                                      Promise<td_api::object_ptr<td_api::CraftGiftResult>> &&promise) {
+  TRY_STATUS_PROMISE(promise, G()->close_status());
+  CHECK(result != nullptr);
+  switch (result->get_id()) {
+    case td_api::craftGiftResultSuccess::ID:
+      // the used gifts are lost, but the crafted gift is received
+      td_->user_manager_->on_update_my_gift_count(1 - used_gift_count);
+      break;
+    case td_api::craftGiftResultFail::ID:
+      td_->user_manager_->on_update_my_gift_count(-used_gift_count);
+      break;
+    case td_api::craftGiftResultTooEarly::ID:
+    case td_api::craftGiftResultInvalidGift::ID:
+      break;
+    default:
+      UNREACHABLE();
+  }
+  promise.set_value(std::move(result));
 }
 
 void StarGiftManager::transfer_gift(BusinessConnectionId business_connection_id, StarGiftId star_gift_id,
@@ -3234,6 +3519,9 @@ void StarGiftManager::send_gift_offer(DialogId owner_dialog_id, const string &gi
   if (!td_->dialog_manager_->have_input_peer(owner_dialog_id, false, AccessRights::Read)) {
     return promise.set_error(400, "Can't access the chat");
   }
+  if (price.is_empty()) {
+    return promise.set_error(400, "Gift price must be non-empty");
+  }
   if (paid_message_star_count < 0) {
     return promise.set_error(400, "Invalid amount of Telegram Stars specified");
   }
@@ -3254,7 +3542,136 @@ void StarGiftManager::process_gift_offer(MessageId message_id, bool decline, Pro
   if (!message_id.is_server()) {
     return promise.set_error(400, "Invalid offer message identifier specified");
   }
+  if (!decline) {
+    // the gift is sold to the buyer
+    promise = PromiseCreator::lambda([actor_id = actor_id(this), dialog_id = td_->dialog_manager_->get_my_dialog_id(),
+                                      promise = std::move(promise)](Result<Unit> &&result) mutable {
+      if (result.is_error()) {
+        return promise.set_error(result.move_as_error());
+      }
+      send_closure(actor_id, &StarGiftManager::on_dialog_gift_transferred, dialog_id, DialogId(), std::move(promise));
+    });
+  }
   td_->create_handler<ResolveStarGiftOfferQuery>(std::move(promise))->send(message_id, decline);
+}
+
+void StarGiftManager::send_gift_onchain_offer(
+    const string &gift_name, int64 gram_amount, int32 duration,
+    Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise) {
+  if (gram_amount <= 0) {
+    return promise.set_error(400, "Invalid amount specified");
+  }
+  td_->create_handler<SendStarGiftOnchainOfferQuery>(std::move(promise))->send(gift_name, gram_amount, duration);
+}
+
+void StarGiftManager::cancel_gift_onchain_offer(
+    MessageId message_id, Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise) {
+  if (!message_id.is_server()) {
+    return promise.set_error(400, "Invalid offer message identifier specified");
+  }
+  td_->create_handler<CancelStarGiftOnchainOfferQuery>(std::move(promise))->send(message_id);
+}
+
+void StarGiftManager::accept_gift_onchain_offer(
+    MessageId message_id, Promise<td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>> &&promise) {
+  if (!message_id.is_server()) {
+    return promise.set_error(400, "Invalid offer message identifier specified");
+  }
+  td_->create_handler<AcceptStarGiftOnchainOfferQuery>(std::move(promise))->send(message_id);
+}
+
+void StarGiftManager::decline_gift_onchain_offer(MessageId message_id, Promise<Unit> &&promise) {
+  if (!message_id.is_server()) {
+    return promise.set_error(400, "Invalid offer message identifier specified");
+  }
+  td_->create_handler<DeclineStarGiftOnchainOfferQuery>(std::move(promise))->send(message_id);
+}
+
+td_api::object_ptr<td_api::tonWalletMessage> StarGiftManager::get_ton_wallet_message_object(
+    telegram_api::object_ptr<telegram_api::payments_starGiftOnchainOfferTxMessage> &&message) {
+  CHECK(message != nullptr);
+  td_api::object_ptr<td_api::tonSmartContractInitialState> initial_state;
+  if (message->init_state_ != nullptr) {
+    initial_state = td_api::make_object<td_api::tonSmartContractInitialState>(
+        message->init_state_->code_.as_slice().str(), message->init_state_->data_.as_slice().str());
+  }
+  return td_api::make_object<td_api::tonWalletMessage>(std::move(message->destination_), message->value_,
+                                                       message->mode_, message->body_.as_slice().str(),
+                                                       std::move(initial_state));
+}
+
+td_api::object_ptr<td_api::giftOnChainPurchaseOfferTransaction>
+StarGiftManager::get_gift_onchain_purchase_offer_transaction_object(
+    telegram_api::object_ptr<telegram_api::payments_starGiftOnchainOfferTx> &&transaction) {
+  CHECK(transaction != nullptr);
+  td_api::object_ptr<td_api::tonWalletMessage> gasless_message;
+  if (transaction->gasless_message_ != nullptr) {
+    gasless_message = get_ton_wallet_message_object(std::move(transaction->gasless_message_));
+  }
+  return td_api::make_object<td_api::giftOnChainPurchaseOfferTransaction>(
+      std::move(transaction->offer_address_), transaction->expires_at_,
+      get_ton_wallet_message_object(std::move(transaction->message_)), std::move(gasless_message),
+      transaction->rent_budget_, transaction->execution_allowance_, transaction->forward_amount_, transaction->fine_);
+}
+
+void StarGiftManager::buy_gift_onchain(const string &gift_name, DialogId owner_dialog_id, int64 gram_amount,
+                                       td_api::object_ptr<td_api::formattedText> text, bool is_private,
+                                       Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise) {
+  if (gram_amount <= 0) {
+    return promise.set_error(400, "Invalid amount specified");
+  }
+  telegram_api::object_ptr<telegram_api::InputPeer> input_peer;
+  if (owner_dialog_id != td_->dialog_manager_->get_my_dialog_id()) {
+    input_peer = td_->dialog_manager_->get_input_peer(owner_dialog_id, AccessRights::Read);
+    if (input_peer == nullptr) {
+      return promise.set_error(400, "Have no access to the new gift owner");
+    }
+  }
+  TRY_RESULT_PROMISE(
+      promise, message,
+      get_formatted_text(td_, td_->dialog_manager_->get_my_dialog_id(), std::move(text), false, true, true, false));
+  remove_unallowed_quote_entities(message);
+  telegram_api::object_ptr<telegram_api::textWithEntities> input_message;
+  if (!message.is_empty()) {
+    input_message = get_input_text_with_entities(td_->user_manager_.get(), message, "buy_gift_onchain");
+  }
+  td_->create_handler<BuyStarGiftOnchainQuery>(std::move(promise))
+      ->send(gift_name, gram_amount, std::move(input_peer), std::move(input_message), !is_private);
+}
+
+td_api::object_ptr<td_api::GiftOnChainSaleTransaction> StarGiftManager::get_gift_onchain_sale_transaction_object(
+    telegram_api::object_ptr<telegram_api::payments_StarGiftOnchainSalePayload> &&payload_ptr) {
+  CHECK(payload_ptr != nullptr);
+  switch (payload_ptr->get_id()) {
+    case telegram_api::payments_starGiftOnchainSalePayload::ID: {
+      auto payload = telegram_api::move_object_as<telegram_api::payments_starGiftOnchainSalePayload>(payload_ptr);
+      return td_api::make_object<td_api::giftOnChainSaleTransactionFragment>(
+          std::move(payload->nft_address_), payload->payload_.as_slice().str(), payload->amount_,
+          payload->gasless_available_);
+    }
+    case telegram_api::payments_starGiftOnchainFixedSalePayload::ID: {
+      auto payload = telegram_api::move_object_as<telegram_api::payments_starGiftOnchainFixedSalePayload>(payload_ptr);
+      return td_api::make_object<td_api::giftOnChainSaleTransactionFixedPrice>(
+          std::move(payload->sale_address_), transform(std::move(payload->messages_), get_ton_wallet_message_object),
+          transform(std::move(payload->gasless_messages_), get_ton_wallet_message_object));
+    }
+    default:
+      UNREACHABLE();
+      return nullptr;
+  }
+}
+
+void StarGiftManager::sell_gift_onchain(const string &gift_name, int64 gram_amount,
+                                        Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise) {
+  if (gram_amount <= 0) {
+    return promise.set_error(400, "Invalid amount specified");
+  }
+  td_->create_handler<UpdateStarGiftOnchainPriceQuery>(std::move(promise))->send(gift_name, gram_amount);
+}
+
+void StarGiftManager::cancel_gift_onchain_sale(
+    const string &gift_name, Promise<td_api::object_ptr<td_api::GiftOnChainSaleTransaction>> &&promise) {
+  td_->create_handler<CancelStarGiftOnchainSaleQuery>(std::move(promise))->send(gift_name);
 }
 
 void StarGiftManager::get_saved_star_gifts(BusinessConnectionId business_connection_id, DialogId dialog_id,
@@ -3263,9 +3680,7 @@ void StarGiftManager::get_saved_star_gifts(BusinessConnectionId business_connect
                                            bool exclude_unique, bool peer_color_available, bool exclude_hosted,
                                            bool sort_by_value, const string &offset, int32 limit,
                                            Promise<td_api::object_ptr<td_api::receivedGifts>> &&promise) {
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   if (business_connection_id.is_valid()) {
     TRY_STATUS_PROMISE(promise, td_->business_connection_manager_->check_business_connection(business_connection_id));
   }
@@ -3285,9 +3700,7 @@ void StarGiftManager::get_saved_star_gift(StarGiftId star_gift_id,
 
 void StarGiftManager::get_craft_star_gifts(int64 gift_id, const string &offset, int32 limit,
                                            Promise<td_api::object_ptr<td_api::giftsForCrafting>> &&promise) {
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   td_->create_handler<GetCraftStarGiftsQuery>(std::move(promise))->send(gift_id, offset, limit);
 }
 
@@ -3307,7 +3720,7 @@ void StarGiftManager::get_star_gift_withdrawal_url(StarGiftId star_gift_id, Prom
   }
   auto temp_password_state = PasswordManager::get_temp_password_state_sync();
   if (!temp_password_state.has_temp_password) {
-    return promise.set_error(400, "Temporary password required to withdraw the gift");
+    return promise.set_error(400, "Temporary password required to mint the gift");
   }
   td_->create_handler<GetStarGiftWithdrawalUrlQuery>(std::move(promise))
       ->send(star_gift_id, temp_password_state.temp_password);
@@ -3346,7 +3759,16 @@ void StarGiftManager::withdraw_star_gift(StarGiftId star_gift_id, bool keep_on_p
   }
   auto temp_password_state = PasswordManager::get_temp_password_state_sync();
   if (!temp_password_state.has_temp_password) {
-    return promise.set_error(400, "Temporary password required to withdraw the gift");
+    return promise.set_error(400, "Temporary password required to mint the gift");
+  }
+  if (!keep_on_profile) {
+    promise = PromiseCreator::lambda([actor_id = actor_id(this), dialog_id = star_gift_id.get_dialog_id(td_),
+                                      promise = std::move(promise)](Result<Unit> &&result) mutable {
+      if (result.is_error()) {
+        return promise.set_error(result.move_as_error());
+      }
+      send_closure(actor_id, &StarGiftManager::on_dialog_gift_transferred, dialog_id, DialogId(), std::move(promise));
+    });
   }
   td_->create_handler<WithdrawStarGiftQuery>(std::move(promise))
       ->send(star_gift_id, keep_on_profile, temp_password_state.temp_password);
@@ -3360,19 +3782,27 @@ void StarGiftManager::set_star_gift_price(StarGiftId star_gift_id, StarGiftResal
 }
 
 void StarGiftManager::get_resale_star_gifts(
-    int64 gift_id, const td_api::object_ptr<td_api::GiftForResaleOrder> &order, bool for_craft, bool for_stars,
+    vector<int64> gift_ids, const string &query, const td_api::object_ptr<td_api::GiftForResaleOrder> &order,
+    bool reverse_order, bool for_craft, bool for_stars, bool for_ton, bool for_fragment,
     const vector<td_api::object_ptr<td_api::UpgradedGiftAttributeId>> &attributes, const string &offset, int32 limit,
     Promise<td_api::object_ptr<td_api::giftsForResale>> &&promise) {
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   if (order == nullptr) {
     return promise.set_error(400, "Gift sort order must be non-empty");
+  }
+  td::unique(gift_ids);
+  if (gift_ids.empty()) {
+    return promise.set_error(400, "Gift identifiers must be non-empty");
+  }
+  auto max_gift_count = td_->option_manager_->get_option_integer("gift_resale_search_gift_count_max");
+  if (static_cast<int64>(gift_ids.size()) > max_gift_count) {
+    return promise.set_error(400, "Too many gift identifiers specified");
   }
   TRY_RESULT_PROMISE(promise, attribute_ids, StarGiftAttributeId::get_star_gift_attribute_ids(attributes));
 
   td_->create_handler<GetResaleStarGiftsQuery>(std::move(promise))
-      ->send(gift_id, order, for_craft, for_stars, attribute_ids, offset, limit);
+      ->send(gift_ids, query, order, reverse_order, for_craft, for_stars, for_ton, for_fragment, attribute_ids, offset,
+             limit);
 }
 
 void StarGiftManager::get_gift_collections(DialogId dialog_id,
@@ -3387,6 +3817,9 @@ void StarGiftManager::create_gift_collection(DialogId dialog_id, const string &t
                                              Promise<td_api::object_ptr<td_api::giftCollection>> &&promise) {
   TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
                                                                         "create_gift_collection"));
+  if (title.empty()) {
+    return promise.set_error(400, "Gift collection name must be non-empty");
+  }
   TRY_STATUS_PROMISE(promise, check_star_gift_ids(star_gift_ids, dialog_id));
   td_->create_handler<CreateStarGiftCollectionQuery>(std::move(promise))->send(dialog_id, title, star_gift_ids);
 }

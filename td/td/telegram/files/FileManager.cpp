@@ -40,6 +40,7 @@
 #include "td/utils/Time.h"
 #include "td/utils/tl_helpers.h"
 #include "td/utils/tl_parsers.h"
+#include "td/utils/utf8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -905,22 +906,34 @@ void FileNode::on_info_flushed() {
   info_changed_flag_ = false;
 }
 
+// local paths can be in any encoding, but the suggested path can be sent to the server or returned to the app
+static string get_utf8_file_path(string path) {
+  if (check_utf8(path)) {
+    return path;
+  }
+  auto extension = PathView(path).extension();
+  if (!extension.empty() && check_utf8(extension)) {
+    return PSTRING() << "file." << extension;
+  }
+  return "file";
+}
+
 string FileNode::suggested_path() const {
   if (!remote_name_.empty()) {
-    return remote_name_;
+    return get_utf8_file_path(remote_name_);
   }
   if (!url_.empty()) {
     auto file_name = get_url_file_name(url_);
     if (!file_name.empty()) {
-      return file_name;
+      return get_utf8_file_path(std::move(file_name));
     }
   }
   if (generate_ != nullptr) {
     if (!generate_->original_path_.empty()) {
-      return generate_->original_path_;
+      return get_utf8_file_path(PathView(generate_->original_path_).file_name().str());
     }
   }
-  return local_.file_name().str();
+  return get_utf8_file_path(local_.file_name().str());
 }
 
 /*** FileView ***/
@@ -1415,6 +1428,7 @@ string FileManager::get_file_name(FileType file_type, Slice path) {
     case FileType::SecureEncrypted:
     case FileType::SecureDecrypted:
     case FileType::CallLog:
+    case FileType::SpeechRecognitionAudio:
       break;
     default:
       UNREACHABLE();
@@ -2887,28 +2901,27 @@ void FileManager::read_file_part(FileId file_id, int64 offset, int64 count, int 
     is_partial = true;
   }
 
-  auto read_file_part_promise =
-      PromiseCreator::lambda([actor_id = actor_id(this), file_id, offset, count, left_tries, is_partial,
-                              promise = std::move(promise)](Result<string> r_bytes) mutable {
-        if (r_bytes.is_error()) {
-          LOG(INFO) << "Failed to read file bytes: " << r_bytes.error();
-          if (left_tries == 1 || !is_partial) {
-            return promise.set_error(400, "Failed to read the file");
-          }
+  auto read_file_part_promise = PromiseCreator::lambda([actor_id = actor_id(this), file_id, offset, count, left_tries,
+                                                        is_partial,
+                                                        promise = std::move(promise)](Result<string> r_bytes) mutable {
+    if (r_bytes.is_error()) {
+      LOG(INFO) << "Failed to read file bytes: " << r_bytes.error();
+      if (left_tries == 1 || !is_partial) {
+        return promise.set_error(400, "Failed to read the file");
+      }
 
-          // the temporary file could be moved from temp to persistent directory
-          // we need to wait for the corresponding update and repeat the reading
-          create_actor<SleepActor>("RepeatReadFilePartActor", 0.01,
-                                   PromiseCreator::lambda([actor_id, file_id, offset, count, left_tries,
-                                                           promise = std::move(promise)](Unit) mutable {
-                                     send_closure(actor_id, &FileManager::read_file_part, file_id, offset, count,
-                                                  left_tries - 1, std::move(promise));
-                                   }))
-              .release();
-        } else {
-          promise.set_value(r_bytes.move_as_ok());
-        }
-      });
+      // the temporary file could be moved from temp to persistent directory
+      // we need to wait for the corresponding update and repeat the reading
+      create_actor<SleepActor>("RepeatReadFilePartActor", 0.01,
+                               [actor_id, file_id, offset, count, left_tries, promise = std::move(promise)]() mutable {
+                                 send_closure(actor_id, &FileManager::read_file_part, file_id, offset, count,
+                                              left_tries - 1, std::move(promise));
+                               })
+          .release();
+    } else {
+      promise.set_value(r_bytes.move_as_ok());
+    }
+  });
   send_closure(file_load_manager_, &FileLoadManager::read_file_part, *path, offset, count,
                std::move(read_file_part_promise));
 }
@@ -3044,29 +3057,49 @@ void FileManager::download(FileId file_id, int64 internal_download_id, std::shar
     callback->on_download_error(file_id, error.clone());
     return promise.set_error(std::move(error));
   }
+  if (internal_download_id != 0) {
+    pending_internal_download_generations_.erase(internal_download_id);
+  }
   if (node->local_.type() == LocalFileLocation::Type::Empty) {
     return download_impl(file_id, internal_download_id, std::move(callback), new_priority, offset, limit, Status::OK(),
-                         std::move(promise));
+                         0, std::move(promise));
+  }
+
+  uint64 download_generation = 0;
+  if (internal_download_id != 0) {
+    download_generation = ++current_internal_download_generation_;
+    pending_internal_download_generations_[internal_download_id] = download_generation;
   }
 
   LOG(INFO) << "Asynchronously check location of file " << file_id << " before downloading";
-  auto check_promise =
-      PromiseCreator::lambda([actor_id = actor_id(this), file_id, internal_download_id, callback = std::move(callback),
-                              new_priority, offset, limit, promise = std::move(promise)](Result<Unit> result) mutable {
+  auto check_promise = PromiseCreator::lambda(
+      [actor_id = actor_id(this), file_id, internal_download_id, callback = std::move(callback), new_priority, offset,
+       limit, download_generation, promise = std::move(promise)](Result<Unit> result) mutable {
         Status check_status;
         if (result.is_error()) {
           check_status = result.move_as_error();
         }
         send_closure(actor_id, &FileManager::download_impl, file_id, internal_download_id, std::move(callback),
-                     new_priority, offset, limit, std::move(check_status), std::move(promise));
+                     new_priority, offset, limit, std::move(check_status), download_generation, std::move(promise));
       });
   check_local_location_async(node, true, std::move(check_promise));
 }
 
 void FileManager::download_impl(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
                                 int32 new_priority, int64 offset, int64 limit, Status check_status,
-                                Promise<td_api::object_ptr<td_api::file>> promise) {
+                                uint64 download_generation, Promise<td_api::object_ptr<td_api::file>> promise) {
   TRY_STATUS_PROMISE(promise, G()->close_status());
+
+  if (download_generation != 0) {
+    auto it = pending_internal_download_generations_.find(internal_download_id);
+    if (it == pending_internal_download_generations_.end() || it->second != download_generation) {
+      LOG(INFO) << "Skip canceled download of file " << file_id << " with internal identifier " << internal_download_id;
+      auto error = Status::Error(200, "Canceled");
+      callback->on_download_error(file_id, error.clone());
+      return promise.set_error(std::move(error));
+    }
+    pending_internal_download_generations_.erase(it);
+  }
 
   LOG(INFO) << "Download file " << file_id << " with priority " << new_priority << " and internal identifier "
             << internal_download_id;
@@ -3170,6 +3203,10 @@ void FileManager::finish_downloads(FileId file_id, const Status &status) {
 void FileManager::cancel_download(FileId file_id, int64 internal_download_id, bool only_if_pending) {
   if (G()->close_flag()) {
     return;
+  }
+
+  if (internal_download_id != 0) {
+    pending_internal_download_generations_.erase(internal_download_id);
   }
 
   auto node = get_sync_file_node(file_id);
@@ -3582,6 +3619,7 @@ bool FileManager::delete_partial_remote_location(FileUploadId file_upload_id) {
   };
   if (node->remote_.is_full_alive) {
     LOG(INFO) << "Upload isn't needed for " << file_upload_id;
+    run_upload(node, vector<int>());
     return true;
   }
 
@@ -3592,20 +3630,25 @@ bool FileManager::delete_partial_remote_location(FileUploadId file_upload_id) {
     callback->on_upload_error(file_upload_id, Status::Error(200, "Canceled"));
   }
 
+  Status status;
   if (node->local_.type() != LocalFileLocation::Type::Full) {
     // TODO local location isn't actually required for upload
-    LOG(INFO) << "Need full local location to upload " << file_upload_id;
-    return false;
+    status = Status::Error(400, "File has no full local location");
+  } else {
+    status = check_local_location(node, false);
   }
-
-  auto status = check_local_location(node, false);
   if (status.is_error()) {
     LOG(INFO) << "Need full local location to upload " << file_upload_id << ": " << status;
-    return false;
+    run_generate(node);
   }
-
   run_upload(node, vector<int>());
-  return true;
+  if (status.is_error() && node->upload_id_ == 0 && node->generate_id_ == 0) {
+    // other uploads of the file can't be continued
+    for (auto file_id : vector<FileId>(node->file_ids_)) {
+      finish_uploads(file_id, Status::Error(400, "File not found"));
+    }
+  }
+  return status.is_ok();
 }
 
 void FileManager::delete_partial_remote_location_if_needed(FileUploadId file_upload_id, bool was_uploaded) {
@@ -3873,6 +3916,13 @@ void FileManager::run_upload(FileNodePtr node, vector<int> bad_parts) {
     return;
   }
 
+  if (!file_view.has_full_local_location() && node->generate_id_ == 0) {
+    LOG(INFO) << "Have nothing to upload for file " << node->main_file_id_;
+    FileUploadManager::QueryId query_id = upload_queries_.create(UploadQuery{file_id, UploadQuery::Type::Upload});
+    node->upload_id_ = query_id;
+    return on_upload_error(query_id, Status::Error(400, "Can't upload file: have no valid file reference"));
+  }
+
   if (!node->remote_.partial && node->get_by_hash_) {
     LOG(INFO) << "Get file " << node->main_file_id_ << " by hash";
     FileUploadManager::QueryId query_id = upload_queries_.create(UploadQuery{file_id, UploadQuery::Type::UploadByHash});
@@ -3992,7 +4042,7 @@ static bool is_background_type(FileType type) {
   return type == FileType::Wallpaper || type == FileType::Background;
 }
 
-Result<FileId> FileManager::from_persistent_id(CSlice persistent_id, FileType file_type) {
+Result<FileId> FileManager::from_persistent_id(Slice persistent_id, FileType file_type) {
   if (persistent_id.find('.') != string::npos) {
     auto r_http_url = parse_url(persistent_id);
     if (r_http_url.is_error()) {
@@ -4120,6 +4170,10 @@ td_api::object_ptr<td_api::file> FileManager::get_file_object(FileId file_id) {
   auto local_total_size = file_node->local_total_size();
   auto remote_size = file_node->remote_size();
   string path = file_node->path();
+  if (!check_utf8(path)) {
+    // the path can't be returned to the app
+    path.clear();
+  }
   bool can_be_deleted = file_node->can_delete();
 
   auto file_view = FileView(file_node_ptr);
@@ -4150,11 +4204,16 @@ Result<FileId> FileManager::check_input_file_id(FileType type, Result<FileId> re
     return Status::Error(400, "File not found");
   }
   auto file_view = FileView(file_node);
-  FileType real_type = file_view.get_type();
+  const auto *main_remote_location = file_view.get_main_remote_location();
+  FileType real_type = main_remote_location != nullptr ? main_remote_location->file_type_ : file_view.get_type();
   LOG(INFO) << "Checking file " << file_id << " of type " << type << "/" << real_type;
   if (!is_encrypted && !is_secure) {
-    if (real_type != type && !(real_type == FileType::Temp && file_view.has_url()) &&
-        !(is_document_file_type(real_type) && is_document_file_type(type)) &&
+    if (real_type == FileType::Temp && type != FileType::Temp && file_view.has_url()) {
+      // use a separate file by URL for each file type
+      return check_input_file_id(type, register_url(*file_view.get_url(), type, DialogId()), is_encrypted, allow_zero,
+                                 is_secure);
+    }
+    if (real_type != type && !(is_document_file_type(real_type) && is_document_file_type(type)) &&
         !(is_background_type(real_type) && is_background_type(type)) &&
         !(file_view.is_encrypted() && type == FileType::Ringtone) &&
         !(real_type == FileType::PhotoStory && type == FileType::Photo) &&
@@ -4194,11 +4253,17 @@ Result<FileId> FileManager::get_input_thumbnail_file_id(const tl_object_ptr<td_a
           owner_dialog_id, 0, false);
     }
     case td_api::inputFileId::ID:
-      return Status::Error(400, "InputFileId is not supported for thumbnails");
+      return Status::Error(400, "Can't use inputFileId for thumbnails");
     case td_api::inputFileRemote::ID:
-      return Status::Error(400, "InputFileRemote is not supported for thumbnails");
+      return Status::Error(400, "Can't use inputFileRemote for thumbnails");
     case td_api::inputFileGenerated::ID: {
       auto *generated_thumbnail = static_cast<const td_api::inputFileGenerated *>(thumbnail_input_file.get());
+      if (!check_utf8(generated_thumbnail->original_path_)) {
+        return Status::Error(400, "File original path must be encoded in UTF-8");
+      }
+      if (!check_utf8(generated_thumbnail->conversion_)) {
+        return Status::Error(400, "File conversion must be encoded in UTF-8");
+      }
       return register_generate(is_encrypted ? FileType::EncryptedThumbnail : FileType::Thumbnail,
                                generated_thumbnail->original_path_, generated_thumbnail->conversion_, owner_dialog_id,
                                generated_thumbnail->expected_size_);
@@ -4297,6 +4362,12 @@ Result<FileId> FileManager::get_input_file_id(FileType type, const tl_object_ptr
       }
       case td_api::inputFileGenerated::ID: {
         auto *generated_file = static_cast<const td_api::inputFileGenerated *>(file.get());
+        if (!check_utf8(generated_file->original_path_)) {
+          return Status::Error(400, "File original path must be encoded in UTF-8");
+        }
+        if (!check_utf8(generated_file->conversion_)) {
+          return Status::Error(400, "File conversion must be encoded in UTF-8");
+        }
         return register_generate(new_type, generated_file->original_path_, generated_file->conversion_, owner_dialog_id,
                                  generated_file->expected_size_);
       }
@@ -4482,6 +4553,9 @@ bool FileManager::extract_was_uploaded(const telegram_api::InputMedia *input_med
   }
 
   auto input_media_id = input_media->get_id();
+  if (input_media_id == telegram_api::inputMediaInvoice::ID) {
+    return extract_was_uploaded(static_cast<const telegram_api::inputMediaInvoice *>(input_media)->extended_media_);
+  }
   if (input_media_id == telegram_api::inputMediaPaidMedia::ID) {
     auto &extended_media = static_cast<const telegram_api::inputMediaPaidMedia *>(input_media)->extended_media_;
     if (extended_media.size() > 1u) {
@@ -4514,6 +4588,9 @@ bool FileManager::extract_was_thumbnail_uploaded(const telegram_api::InputMedia 
   switch (input_media->get_id()) {
     case telegram_api::inputMediaUploadedDocument::ID:
       return static_cast<const telegram_api::inputMediaUploadedDocument *>(input_media)->thumb_ != nullptr;
+    case telegram_api::inputMediaInvoice::ID:
+      return extract_was_thumbnail_uploaded(
+          static_cast<const telegram_api::inputMediaInvoice *>(input_media)->extended_media_);
     case telegram_api::inputMediaPaidMedia::ID: {
       auto &extended_media = static_cast<const telegram_api::inputMediaPaidMedia *>(input_media)->extended_media_;
       if (extended_media.size() > 1u) {
@@ -5123,7 +5200,7 @@ void FileManager::on_upload_error(FileUploadManager::QueryId query_id, Status st
 
 void FileManager::on_download_error_impl(FileNodePtr node, DownloadQuery::Type type, bool was_active, Status status) {
   SCOPE_EXIT {
-    try_flush_node(node, "on_error_impl");
+    try_flush_node(node, "on_download_error_impl");
   };
 
   if ((status.message() == "FILE_ID_INVALID" || status.message() == "LOCATION_INVALID") &&
@@ -5187,7 +5264,7 @@ void FileManager::on_download_error_impl(FileNodePtr node, DownloadQuery::Type t
         !begins_with(status.message(), "FILE_DOWNLOAD_ID_INVALID") &&
         !begins_with(status.message(), "FILE_DOWNLOAD_LIMIT")) {
       // Remove partial location
-      CSlice path = node->local_.partial().path_;
+      Slice path = node->local_.partial().path_;
       if (begins_with(path, get_files_temp_dir(FileType::SecureDecrypted)) ||
           begins_with(path, get_files_temp_dir(FileType::Video))) {
         LOG(INFO) << "Unlink file " << path;
@@ -5287,6 +5364,11 @@ void FileManager::on_upload_error_impl(FileNodePtr node, UploadQuery::Type type,
 }
 
 void FileManager::on_file_load_error(FileNodePtr node, Status status) {
+  if (!check_utf8(status.message())) {
+    // the error can contain a local file path, which isn't required to be encoded in UTF-8
+    status = Status::Error(status.code(), "Failed to access the file");
+  }
+
   // Stop everything on error
   do_cancel_generate(node);
   do_cancel_download(node);
@@ -5424,6 +5506,11 @@ void FileManager::hangup() {
         on_upload_error_impl(node, query.type_, was_active, Global::request_aborted_error());
       }
     }
+  }
+  while (!file_upload_requests_.empty()) {
+    // finish uploads, which wait for another upload of the same file
+    auto file_id = file_upload_requests_.begin()->first;
+    finish_uploads(file_id, Global::request_aborted_error());
   }
   is_closed_ = true;
   stop();

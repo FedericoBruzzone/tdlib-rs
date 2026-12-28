@@ -27,6 +27,8 @@
 #include "td/utils/ScopeGuard.h"
 #include "td/utils/tl_helpers.h"
 
+#include <utility>
+
 namespace td {
 
 class GetAutoSaveSettingsQuery final : public Td::ResultHandler {
@@ -239,15 +241,11 @@ void AutosaveManager::AutosaveSettings::parse(ParserT &parser) {
   td::parse(chat_settings_, parser);
   td::parse(broadcast_settings_, parser);
   if (has_exceptions) {
-    uint32 size;
-    td::parse(size, parser);
-    for (size_t i = 0; i < size; i++) {
-      DialogId dialog_id;
-      DialogAutosaveSettings settings;
-      td::parse(dialog_id, parser);
-      td::parse(settings, parser);
-      if (dialog_id.is_valid()) {
-        exceptions_.emplace(dialog_id, std::move(settings));
+    vector<std::pair<DialogId, DialogAutosaveSettings>> exceptions;
+    td::parse(exceptions, parser);
+    for (auto &exception : exceptions) {
+      if (exception.first.is_valid()) {
+        exceptions_.emplace(exception.first, std::move(exception.second));
       }
     }
   }
@@ -309,7 +307,7 @@ void AutosaveManager::on_load_autosave_settings_from_database(string value) {
     dependencies.add_dialog_and_dependencies(exception.first);
   }
   if (!dependencies.resolve_force(td_, "on_load_autosave_settings_from_database", true)) {
-    G()->td_db()->get_binlog_pmc()->erase(get_autosave_settings_database_key());
+    G()->td_db()->get_sqlite_pmc()->erase(get_autosave_settings_database_key(), Auto());
     settings_ = {};
     return reload_autosave_settings();
   }
@@ -430,7 +428,7 @@ void AutosaveManager::save_autosave_settings() {
   if (G()->use_message_database()) {
     LOG(INFO) << "Save autosave settings to database";
     G()->td_db()->get_sqlite_pmc()->set(get_autosave_settings_database_key(),
-                                        log_event_store(settings_).as_slice().str(), Auto());
+                                        log_event_store(settings_, true).as_slice().str(), Auto());
   }
 }
 
@@ -444,6 +442,7 @@ void AutosaveManager::set_autosave_settings(td_api::object_ptr<td_api::AutosaveS
     return promise.set_error(400, "Autosave settings must be loaded first");
   }
   auto new_settings = DialogAutosaveSettings(settings.get());
+  DialogAutosaveSettings no_exception_settings;
   DialogAutosaveSettings *old_settings = nullptr;
   bool users = false;
   bool chats = false;
@@ -462,12 +461,14 @@ void AutosaveManager::set_autosave_settings(td_api::object_ptr<td_api::AutosaveS
       broadcasts = true;
       old_settings = &settings_.broadcast_settings_;
       break;
-    case td_api::autosaveSettingsScopeChat::ID:
+    case td_api::autosaveSettingsScopeChat::ID: {
       dialog_id = DialogId(static_cast<const td_api::autosaveSettingsScopeChat *>(scope.get())->chat_id_);
       TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
                                                                             "set_autosave_settings"));
-      old_settings = &settings_.exceptions_[dialog_id];
+      auto it = settings_.exceptions_.find(dialog_id);
+      old_settings = it == settings_.exceptions_.end() ? &no_exception_settings : &it->second;
       break;
+    }
     default:
       UNREACHABLE();
   }
@@ -478,7 +479,11 @@ void AutosaveManager::set_autosave_settings(td_api::object_ptr<td_api::AutosaveS
   if (*old_settings == new_settings) {
     return promise.set_value(Unit());
   }
+  auto input_settings = new_settings.get_input_auto_save_settings();
   if (new_settings.are_inited_) {
+    if (old_settings == &no_exception_settings) {
+      old_settings = &settings_.exceptions_[dialog_id];
+    }
     *old_settings = std::move(new_settings);
     send_update_autosave_settings(std::move(scope), *old_settings);
   } else {
@@ -490,7 +495,7 @@ void AutosaveManager::set_autosave_settings(td_api::object_ptr<td_api::AutosaveS
   save_autosave_settings();
 
   td_->create_handler<SaveAutoSaveSettingsQuery>(std::move(promise))
-      ->send(users, chats, broadcasts, dialog_id, new_settings.get_input_auto_save_settings());
+      ->send(users, chats, broadcasts, dialog_id, std::move(input_settings));
 }
 
 void AutosaveManager::clear_autosave_settings_exceptions(Promise<Unit> &&promise) {

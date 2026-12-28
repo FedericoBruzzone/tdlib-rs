@@ -102,8 +102,11 @@ td_api::object_ptr<td_api::updateTextCompositionStyles> AiComposeTones::get_upda
 }
 
 Result<telegram_api::object_ptr<telegram_api::InputAiComposeTone>> AiComposeTones::get_input_ai_compose_tone(
-    const string &name) const {
+    const string &name, bool allow_empty) const {
   if (name.empty()) {
+    if (!allow_empty) {
+      return Status::Error(400, "Style not found");
+    }
     return nullptr;
   }
   for (const auto &tone : tones_) {
@@ -115,6 +118,15 @@ Result<telegram_api::object_ptr<telegram_api::InputAiComposeTone>> AiComposeTone
     return telegram_api::make_object<telegram_api::inputAiComposeToneSlug>(name);
   }
   return Status::Error(400, "Style not found");
+}
+
+string AiComposeTones::get_tone_name(int64 tone_id) const {
+  for (const auto &tone : tones_) {
+    if (tone.has_id(tone_id)) {
+      return tone.get_name();
+    }
+  }
+  return string();
 }
 
 void AiComposeTones::add_dependencies(Dependencies &dependencies) const {

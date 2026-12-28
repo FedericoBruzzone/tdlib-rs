@@ -64,7 +64,7 @@ static vector<CallFullId> load_recent_call_full_ids() {
 }
 
 static void save_recent_call_full_ids(const vector<CallFullId> &recent_call_full_ids) {
-  G()->td_db()->get_binlog_pmc()->set("recent_call_ids", log_event_store(recent_call_full_ids).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set("recent_call_ids", log_event_store(recent_call_full_ids, false).as_slice().str());
 }
 
 CallProtocol::CallProtocol(const telegram_api::phoneCallProtocol &protocol)
@@ -505,8 +505,7 @@ Status CallActor::do_update_call(const telegram_api::phoneCallAccepted &call) {
     on_get_call_id();
   }
   is_video_ |= call.video_;
-  dh_handshake_.set_g_a(call.g_b_.as_slice());
-  TRY_STATUS(dh_handshake_.run_checks(true, DhCache::instance()));
+  TRY_STATUS(dh_handshake_.set_g_a(call.g_b_.as_slice()));
   std::tie(call_state_.key_fingerprint, call_state_.key) = dh_handshake_.gen_key();
   state_ = State::SendConfirmQuery;
   on_begin_exchanging_key();
@@ -530,8 +529,7 @@ Status CallActor::do_update_call(telegram_api::phoneCall &call) {
 
   LOG(DEBUG) << "Do update call to Ready from " << state_;
   if (state_ == State::WaitAcceptResult) {
-    dh_handshake_.set_g_a(call.g_a_or_b_.as_slice());
-    TRY_STATUS(dh_handshake_.run_checks(true, DhCache::instance()));
+    TRY_STATUS(dh_handshake_.set_g_a(call.g_a_or_b_.as_slice()));
     std::tie(call_state_.key_fingerprint, call_state_.key) = dh_handshake_.gen_key();
   }
   if (call_state_.key_fingerprint != call.key_fingerprint_) {
@@ -868,17 +866,21 @@ void CallActor::flush_call_state() {
     }
     call_state_need_flush_ = false;
 
-    auto peer_id = is_outgoing_ ? user_id_ : call_admin_user_id_;
-    auto update = td_api::make_object<td_api::updateCall>(td_api::make_object<td_api::call>(
-        local_call_id_.get(), call_id_, 0, is_outgoing_, is_video_, call_state_.get_call_state_object()));
-    send_closure(G()->user_manager(), &UserManager::get_user_id_object_async, peer_id,
-                 [td_actor = G()->td(), update = std::move(update)](Result<int64> r_user_id) mutable {
-                   if (r_user_id.is_ok()) {
-                     update->call_->user_id_ = r_user_id.ok();
-                     send_closure(td_actor, &Td::send_update, std::move(update));
-                   }
-                 });
+    send_update_call();
   }
+}
+
+void CallActor::send_update_call() {
+  auto peer_id = is_outgoing_ ? user_id_ : call_admin_user_id_;
+  auto update = td_api::make_object<td_api::updateCall>(td_api::make_object<td_api::call>(
+      local_call_id_.get(), call_id_, 0, is_outgoing_, is_video_, call_state_.get_call_state_object()));
+  send_closure(G()->user_manager(), &UserManager::get_user_id_object_async, peer_id,
+               [td_actor = G()->td(), update = std::move(update)](Result<int64> r_user_id) mutable {
+                 if (r_user_id.is_ok()) {
+                   update->call_->user_id_ = r_user_id.ok();
+                   send_closure(td_actor, &Td::send_update, std::move(update));
+                 }
+               });
 }
 
 void CallActor::start_up() {
@@ -952,6 +954,22 @@ void CallActor::hangup() {
   container_.for_each(
       [](auto id, Promise<NetQueryPtr> &promise) { promise.set_error(Global::request_aborted_error()); });
   stop();
+}
+
+void CallActor::on_closing() {
+  if (call_state_.type == CallState::Type::Empty) {
+    return;
+  }
+  if (call_state_.type != CallState::Type::Discarded && call_state_.type != CallState::Type::Error) {
+    call_state_.type = CallState::Type::Error;
+    call_state_.error = Global::request_aborted_error();
+    call_state_need_flush_ = true;
+  }
+  if (call_state_need_flush_) {
+    // flush_call_state does nothing after closing
+    call_state_need_flush_ = false;
+    send_update_call();
+  }
 }
 
 vector<string> CallActor::get_emojis_fingerprint(const string &key, const string &g_a) {

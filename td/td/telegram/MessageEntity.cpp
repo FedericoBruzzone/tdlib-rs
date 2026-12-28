@@ -697,7 +697,7 @@ static vector<Slice> match_tg_urls(Slice str) {
   const unsigned char *end = str.uend();
   const unsigned char *ptr = begin;
 
-  // '(tg|ton|tonsite)://[a-z0-9_-]{1,253}([/?#][^\s\x{2000}-\x{200b}\x{200e}-\x{200f}\x{2016}-\x{206f}<>«»"]*)?'
+  // '(tg|ton)://[a-z0-9_-]{1,253}([/?#][^\s\x{2000}-\x{200b}\x{200e}-\x{200f}\x{2016}-\x{206f}<>«»"]*)?'
 
   Slice bad_path_end_chars(".:;,('?!`");
 
@@ -712,10 +712,6 @@ static vector<Slice> match_tg_urls(Slice str) {
       if (ptr - begin >= 2 && to_lower(ptr[-2]) == 't' && to_lower(ptr[-1]) == 'g') {
         url_begin = ptr - 2;
       } else if (ptr - begin >= 3 && to_lower(ptr[-3]) == 't' && to_lower(ptr[-2]) == 'o' && to_lower(ptr[-1]) == 'n') {
-        url_begin = ptr - 3;
-      } else if (ptr - begin >= 7 && to_lower(ptr[-7]) == 't' && to_lower(ptr[-6]) == 'o' && to_lower(ptr[-5]) == 'n' &&
-                 to_lower(ptr[-4]) == 's' && to_lower(ptr[-3]) == 'i' && to_lower(ptr[-2]) == 't' &&
-                 to_lower(ptr[-1]) == 'e') {
         url_begin = ptr - 3;
       }
     }
@@ -1381,7 +1377,7 @@ static Slice fix_url(Slice str) {
 }
 
 const FlatHashSet<Slice, SliceHash> &get_valid_short_usernames() {
-  static const FlatHashSet<Slice, SliceHash> valid_usernames{"gif", "nft", "pic", "ufc", "vid"};
+  static const FlatHashSet<Slice, SliceHash> valid_usernames{"ads", "gif", "nft", "pic", "ufc", "vid"};
   return valid_usernames;
 }
 
@@ -1873,6 +1869,12 @@ static bool is_plain_domain(Slice url) {
   return url.find('/') >= url.size() && url.find('?') >= url.size() && url.find('#') >= url.size();
 }
 
+static bool can_have_link_preview(Slice url) {
+  auto scheme = to_lower(url.substr(0, 8));
+  return !begins_with(scheme, "ton:") && !begins_with(scheme, "tg:") && !begins_with(scheme, "ftp:") &&
+         !begins_with(scheme, "tonsite:");
+}
+
 Slice get_first_url(const FormattedText &text) {
   for (auto &entity : text.entities) {
     switch (entity.type) {
@@ -1887,9 +1889,7 @@ Slice get_first_url(const FormattedText &text) {
           continue;
         }
         auto url = utf8_utf16_substr(text.text, entity.offset, entity.length);
-        string scheme = to_lower(url.substr(0, 8));
-        if (scheme == "ton:" || begins_with(scheme, "tg:") || scheme == "ftp:" || scheme == "tonsite:" ||
-            is_plain_domain(url)) {
+        if (!can_have_link_preview(url) || is_plain_domain(url)) {
           continue;
         }
         return url;
@@ -1914,8 +1914,7 @@ Slice get_first_url(const FormattedText &text) {
         break;
       case MessageEntity::Type::TextUrl: {
         Slice url = entity.argument;
-        string scheme = to_lower(url.substr(0, 8));
-        if (scheme == "ton:" || begins_with(scheme, "tg:") || scheme == "ftp:" || scheme == "tonsite:") {
+        if (!can_have_link_preview(url)) {
           continue;
         }
         return url;
@@ -2024,6 +2023,7 @@ Result<vector<MessageEntity>> parse_markdown(string &text) {
     }
 
     int32 entity_offset = utf16_offset;
+    size_t entity_begin_pos = result_size;
     while (i < size && (text[i] != end_character || (is_pre && !(text[i + 1] == '`' && text[i + 2] == '`')))) {
       auto cur_ch = static_cast<unsigned char>(text[i]);
       if (is_utf8_character_first_code_unit(cur_ch)) {
@@ -2033,6 +2033,20 @@ Result<vector<MessageEntity>> parse_markdown(string &text) {
     }
     if (i == size) {
       return Status::Error(400, PSLICE() << "Can't find end of the entity starting at byte offset " << begin_pos);
+    }
+
+    string url;
+    bool has_url = false;
+    if (c == '[' && text[i + 1] == '(') {
+      has_url = true;
+      i += 2;
+      auto url_begin_pos = i;
+      while (i < size && text[i] != ')') {
+        url.push_back(text[i++]);
+      }
+      if (i == size) {
+        return Status::Error(400, PSLICE() << "Can't find end of a URL at byte offset " << url_begin_pos);
+      }
     }
 
     if (entity_offset != utf16_offset) {
@@ -2045,15 +2059,9 @@ Result<vector<MessageEntity>> parse_markdown(string &text) {
           entities.emplace_back(MessageEntity::Type::Bold, entity_offset, entity_length);
           break;
         case '[': {
-          string url;
-          if (text[i + 1] != '(') {
+          if (!has_url) {
             // use text as a URL
-            url.assign(text, begin_pos + 1, i - begin_pos - 1);
-          } else {
-            i += 2;
-            while (i < size && text[i] != ')') {
-              url.push_back(text[i++]);
-            }
+            url.assign(text, entity_begin_pos, result_size - entity_begin_pos);
           }
           auto user_id = LinkManager::get_link_user_id(url);
           if (user_id.is_valid()) {
@@ -4027,6 +4035,7 @@ vector<MessageEntity> get_message_entities(const UserManager *user_manager,
       case telegram_api::messageEntityDiffInsert::ID:
       case telegram_api::messageEntityDiffReplace::ID:
       case telegram_api::messageEntityDiffDelete::ID:
+      case telegram_api::inputMessageEntityMentionName::ID:
         LOG(ERROR) << "Receive " << to_string(server_entity);
         continue;
       default:
@@ -4753,9 +4762,8 @@ Result<FormattedText> get_formatted_text(const Td *td, DialogId dialog_id,
   FormattedText result{std::move(text->text_), std::move(entities)};
   if (parse_markdown) {
     result = parse_markdown_v3(std::move(result));
-    fix_formatted_text(result.text, result.entities, allow_empty, allow_empty && is_bot, false, need_skip_bot_commands,
-                       is_bot || skip_media_timestamps, skip_trim, nullptr)
-        .ensure();
+    TRY_STATUS(fix_formatted_text(result.text, result.entities, allow_empty, allow_empty && is_bot, false,
+                                  need_skip_bot_commands, is_bot || skip_media_timestamps, skip_trim, nullptr));
   }
   remove_unallowed_entities(td, result, dialog_id);
   return std::move(result);

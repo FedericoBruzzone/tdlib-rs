@@ -11,6 +11,7 @@
 #include "td/telegram/DialogManager.h"
 #include "td/telegram/Global.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/ReferralProgramInfo.h"
 #include "td/telegram/StarManager.h"
 #include "td/telegram/Td.h"
@@ -451,9 +452,7 @@ void ReferralProgramManager::search_referral_programs(
     const td_api::object_ptr<td_api::AffiliateType> &affiliate, ReferralProgramSortOrder sort_order,
     const string &offset, int32 limit, Promise<td_api::object_ptr<td_api::foundAffiliatePrograms>> &&promise) {
   TRY_RESULT_PROMISE(promise, affiliate_type, AffiliateType::get_affiliate_type(td_, affiliate));
-  if (limit <= 0) {
-    return promise.set_error(400, "Limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
 
   td_->create_handler<GetSuggestedStarRefBotsQuery>(std::move(promise))
       ->send(affiliate_type, sort_order, offset, limit);
@@ -489,9 +488,7 @@ void ReferralProgramManager::get_connected_referral_programs(
     const td_api::object_ptr<td_api::AffiliateType> &affiliate, const string &offset, int32 limit,
     Promise<td_api::object_ptr<td_api::connectedAffiliatePrograms>> &&promise) {
   TRY_RESULT_PROMISE(promise, affiliate_type, AffiliateType::get_affiliate_type(td_, affiliate));
-  if (limit <= 0) {
-    return promise.set_error(400, "Limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
 
   td_->create_handler<GetConnectedStarRefBotsQuery>(std::move(promise))->send(affiliate_type, offset, limit);
 }

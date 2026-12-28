@@ -20,6 +20,10 @@
 #include <cstring>
 #endif
 
+#if TD_HAVE_OPENSSL
+#include <openssl/err.h>
+#endif
+
 namespace td {
 
 #if TD_PORT_POSIX
@@ -42,7 +46,8 @@ CSlice strerror_safe(int code) {
 string winerror_to_string(int code) {
   const size_t size = 1000;
   wchar_t wbuf[size];
-  auto res_size = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nullptr, code, 0, wbuf, size - 1, nullptr);
+  auto res_size = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, wbuf,
+                                size - 1, nullptr);
   if (res_size == 0) {
     return "Unknown Windows error";
   }
@@ -54,6 +59,13 @@ string winerror_to_string(int code) {
     return "Invalid Windows error";
   }
   return error_message.move_as_ok();
+}
+#endif
+
+#if TD_HAVE_OPENSSL
+Status Status::OpensslError(Slice message) {
+  ERR_clear_error();
+  return Error(message);
 }
 #endif
 

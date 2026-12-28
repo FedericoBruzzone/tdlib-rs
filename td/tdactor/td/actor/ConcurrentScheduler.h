@@ -8,6 +8,7 @@
 
 #include "td/actor/actor.h"
 
+#include "td/utils/Action.h"
 #include "td/utils/common.h"
 #include "td/utils/port/config.h"
 #include "td/utils/port/thread.h"
@@ -19,7 +20,6 @@
 #endif
 
 #include <atomic>
-#include <functional>
 #include <mutex>
 #include <utility>
 
@@ -27,7 +27,7 @@ namespace td {
 
 class ConcurrentScheduler final : private Scheduler::Callback {
  public:
-  explicit ConcurrentScheduler(int32 additional_thread_count, uint64 thread_affinity_mask = 0);
+  explicit ConcurrentScheduler(int32 additional_thread_count, vector<uint64> thread_affinity_masks = {});
 
   void finish_async() {
     schedulers_[0]->finish();
@@ -96,12 +96,12 @@ class ConcurrentScheduler final : private Scheduler::Callback {
   enum class State { Start, Run };
   State state_ = State::Start;
   std::mutex at_finish_mutex_;
-  vector<std::function<void()>> at_finish_;  // can be used during destruction by Scheduler destructors
+  vector<SimpleAction> at_finish_;  // can be used during destruction by Scheduler destructors
   vector<unique_ptr<Scheduler>> schedulers_;
   std::atomic<bool> is_finished_{false};
 #if !TD_THREAD_UNSUPPORTED && !TD_EVENTFD_UNSUPPORTED
   vector<td::thread> threads_;
-  uint64 thread_affinity_mask_ = 0;
+  vector<uint64> thread_affinity_masks_;
 #endif
 #if TD_PORT_WINDOWS
   unique_ptr<detail::Iocp> iocp_;
@@ -111,7 +111,7 @@ class ConcurrentScheduler final : private Scheduler::Callback {
 
   void on_finish() final;
 
-  void register_at_finish(std::function<void()> f) final;
+  void register_at_finish(SimpleAction f) final;
 };
 
 }  // namespace td

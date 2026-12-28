@@ -402,7 +402,7 @@ void AttachMenuManager::init() {
         hash_ = is_cache_outdated ? 0 : attach_menu_bots_log_event.hash_;
         attach_menu_bots_ = std::move(attach_menu_bots_log_event.attach_menu_bots_);
 
-        for (auto attach_menu_bot : attach_menu_bots_) {
+        for (const auto &attach_menu_bot : attach_menu_bots_) {
           auto file_source_id = get_attach_menu_bot_file_source_id(attach_menu_bot.user_id_);
           auto register_file_source = [&](FileId file_id) {
             if (file_id.is_valid()) {
@@ -856,7 +856,7 @@ void AttachMenuManager::save_attach_menu_bots() {
   } else {
     AttachMenuBotsLogEvent attach_menu_bots_log_event{hash_, attach_menu_bots_};
     G()->td_db()->get_binlog_pmc()->set(get_attach_menu_bots_database_key(),
-                                        log_event_store(attach_menu_bots_log_event).as_slice().str());
+                                        log_event_store(attach_menu_bots_log_event, false).as_slice().str());
   }
 }
 

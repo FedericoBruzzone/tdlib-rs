@@ -22,6 +22,7 @@
 #include "td/telegram/MessageQueryManager.h"
 #include "td/telegram/MessagesManager.h"
 #include "td/telegram/MessageTopic.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/OptionManager.h"
 #include "td/telegram/ServerMessageId.h"
 #include "td/telegram/StarManager.h"
@@ -277,6 +278,9 @@ class DeleteSavedHistoryQuery final : public Td::ResultHandler {
   }
 
   void send(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id) {
+    if (!saved_messages_topic_id.have_input_peer(td_)) {
+      return on_error(Status::Error(400, "Can't access the topic"));
+    }
     auto saved_input_peer = saved_messages_topic_id.get_input_peer(td_);
     CHECK(saved_input_peer != nullptr);
 
@@ -313,6 +317,9 @@ class DeleteSavedMessagesByDateQuery final : public Td::ResultHandler {
   }
 
   void send(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id, int32 min_date, int32 max_date) {
+    if (!saved_messages_topic_id.have_input_peer(td_)) {
+      return on_error(Status::Error(400, "Can't access the topic"));
+    }
     auto saved_input_peer = saved_messages_topic_id.get_input_peer(td_);
     CHECK(saved_input_peer != nullptr);
 
@@ -538,10 +545,6 @@ void SavedMessagesManager::tear_down() {
   parent_.reset();
 }
 
-bool SavedMessagesManager::have_topic(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id) const {
-  return get_topic(dialog_id, saved_messages_topic_id) != nullptr;
-}
-
 SavedMessagesTopicId SavedMessagesManager::get_topic_id(DialogId dialog_id, int64 topic_id) const {
   if (topic_id == 0) {
     return SavedMessagesTopicId();
@@ -585,7 +588,7 @@ int64 SavedMessagesManager::get_saved_messages_topic_id_object(DialogId dialog_i
 
 bool SavedMessagesManager::is_last_topic_message(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id,
                                                  MessageId message_id) const {
-  auto *topic_list = get_topic_list(dialog_id);
+  auto *topic_list = find_topic_list(dialog_id);
   if (topic_list == nullptr) {
     return false;
   }
@@ -645,7 +648,7 @@ SavedMessagesManager::SavedMessagesTopic *SavedMessagesManager::add_topic(TopicL
         result->draft_message_date_ = draft_message_object->date_;
       }
     }
-    send_update_saved_messages_topic(topic_list, result.get(), "add_topic");
+    send_update_saved_messages_topic(topic_list, result.get(), "SavedMessagesManager::add_topic");
   }
   if (from_server) {
     result->is_received_from_server_ = true;
@@ -877,19 +880,25 @@ void SavedMessagesManager::on_topic_message_deleted(DialogId dialog_id, SavedMes
 
   LOG(INFO) << "Delete " << message_id << " from " << saved_messages_topic_id << " of " << dialog_id << " from "
             << source;
-  auto *topic_list = get_topic_list(dialog_id);
-  CHECK(topic_list != nullptr);
+  auto *topic_list = find_topic_list(dialog_id);
+  if (topic_list == nullptr) {
+    return;
+  }
   auto *topic = get_topic(topic_list, saved_messages_topic_id);
-  CHECK(topic != nullptr);
+  if (topic == nullptr) {
+    return;
+  }
+  auto it = topic->ordered_messages_.get_const_iterator(message_id);
+  if (*it == nullptr || (*it)->get_message_id() != message_id) {
+    // the message was added when the current user had no access to the topic list
+    return;
+  }
 
   if (message_id == topic->last_message_id_) {
     CHECK(!only_from_memory);
 
     MessageId new_last_message_id;
     int32 new_last_message_date;
-    auto it = topic->ordered_messages_.get_const_iterator(message_id);
-    CHECK(*it != nullptr);
-    CHECK((*it)->get_message_id() == message_id);
     --it;
     if (*it != nullptr) {
       new_last_message_id = (*it)->get_message_id();
@@ -935,7 +944,7 @@ void SavedMessagesManager::on_all_dialog_messages_deleted(DialogId dialog_id) {
     return;
   }
 
-  auto *topic_list = get_topic_list(dialog_id);
+  auto *topic_list = find_topic_list(dialog_id);
   if (topic_list == nullptr) {
     return;
   }
@@ -1041,11 +1050,11 @@ void SavedMessagesManager::repair_topic_unread_count(const SavedMessagesTopic *t
 
   LOG(INFO) << "Repair unread count in " << topic->saved_messages_topic_id_ << " of " << topic->dialog_id_;
   create_actor<SleepActor>("RepairTopicUnreadCountSleepActor", 0.05,
-                           PromiseCreator::lambda([actor_id = actor_id(this), dialog_id = topic->dialog_id_,
-                                                   saved_messages_topic_id = topic->saved_messages_topic_id_](Unit) {
+                           [actor_id = actor_id(this), dialog_id = topic->dialog_id_,
+                            saved_messages_topic_id = topic->saved_messages_topic_id_] {
                              send_closure(actor_id, &SavedMessagesManager::reload_monoforum_topic, dialog_id,
                                           saved_messages_topic_id, Auto());
-                           }))
+                           })
       .release();
 }
 
@@ -1213,7 +1222,7 @@ void SavedMessagesManager::on_update_topic_draft_message(
     return;
   }
   if (topic->dialog_id_ != dialog_id) {
-    LOG(ERROR) << "Can't mark topic as unread in a topic of " << dialog_id;
+    LOG(ERROR) << "Can't update draft message in a topic of " << dialog_id;
     return;
   }
 
@@ -1303,7 +1312,7 @@ void SavedMessagesManager::repair_topic_unread_reaction_count(DialogId dialog_id
     return;
   }
   if (topic->dialog_id_ != dialog_id) {
-    LOG(ERROR) << "Saves Messages must not have unread reactions";
+    LOG(ERROR) << "Saved Messages must not have unread reactions";
     return;
   }
 
@@ -1391,7 +1400,7 @@ void SavedMessagesManager::update_topic_message_count(DialogId dialog_id,
 
 Status SavedMessagesManager::check_monoforum_dialog_id(DialogId dialog_id) const {
   TRY_STATUS(
-      td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read, "get_monoforum_topic_list"));
+      td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read, "check_monoforum_dialog_id"));
   if (!td_->dialog_manager_->is_admined_monoforum_channel(dialog_id)) {
     return Status::Error(400, "Chat is not a channel direct messages chat");
   }
@@ -1403,22 +1412,34 @@ Result<SavedMessagesManager::TopicList *> SavedMessagesManager::get_monoforum_to
   return add_topic_list(dialog_id);
 }
 
-SavedMessagesManager::TopicList *SavedMessagesManager::get_topic_list(DialogId dialog_id) {
-  return const_cast<TopicList *>(const_cast<const SavedMessagesManager *>(this)->get_topic_list(dialog_id));
+SavedMessagesManager::TopicList *SavedMessagesManager::find_topic_list(DialogId dialog_id) {
+  return const_cast<TopicList *>(const_cast<const SavedMessagesManager *>(this)->find_topic_list(dialog_id));
 }
 
-const SavedMessagesManager::TopicList *SavedMessagesManager::get_topic_list(DialogId dialog_id) const {
+const SavedMessagesManager::TopicList *SavedMessagesManager::find_topic_list(DialogId dialog_id) const {
   if (dialog_id == DialogId() || dialog_id == td_->dialog_manager_->get_my_dialog_id()) {
     return &topic_list_;
-  }
-  if (!td_->dialog_manager_->is_admined_monoforum_channel(dialog_id)) {
-    return nullptr;
   }
   auto it = monoforum_topic_lists_.find(dialog_id);
   if (it == monoforum_topic_lists_.end()) {
     return nullptr;
   }
   return it->second.get();
+}
+
+SavedMessagesManager::TopicList *SavedMessagesManager::get_topic_list(DialogId dialog_id) {
+  return const_cast<TopicList *>(const_cast<const SavedMessagesManager *>(this)->get_topic_list(dialog_id));
+}
+
+const SavedMessagesManager::TopicList *SavedMessagesManager::get_topic_list(DialogId dialog_id) const {
+  auto *topic_list = find_topic_list(dialog_id);
+  if (topic_list == nullptr || topic_list == &topic_list_) {
+    return topic_list;
+  }
+  if (!td_->dialog_manager_->is_admined_monoforum_channel(dialog_id)) {
+    return nullptr;
+  }
+  return topic_list;
 }
 
 SavedMessagesManager::TopicList *SavedMessagesManager::add_topic_list(DialogId dialog_id) {
@@ -1453,9 +1474,7 @@ void SavedMessagesManager::load_saved_messages_topics(int32 limit, Promise<Unit>
 
 void SavedMessagesManager::load_topics(TopicList *topic_list, int32 limit, Promise<Unit> &&promise) {
   CHECK(topic_list != nullptr);
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   if (limit == 0) {
     return promise.set_value(Unit());
   }
@@ -2052,12 +2071,7 @@ void SavedMessagesManager::get_topic_history(DialogId dialog_id, SavedMessagesTo
     return promise.set_error(400, "Chat has no topics");
   }
 
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
-  if (limit > MAX_GET_HISTORY) {
-    limit = MAX_GET_HISTORY;
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false, MAX_GET_HISTORY, true));
   if (offset > 0) {
     return promise.set_error(400, "Parameter offset must be non-positive");
   }
@@ -2100,22 +2114,17 @@ void SavedMessagesManager::do_get_topic_history(const TopicList *topic_list, con
     LOG(INFO) << "Have local last " << topic->last_message_id_ << " and " << total_count
               << " messages. Get history from " << from_message_id << " with offset " << offset << " and limit "
               << limit;
-    message_ids = topic->ordered_messages_.get_history(topic->last_message_id_, from_message_id, offset, limit,
-                                                       left_tries == 0 /* && !only_local*/);
+    if (limit > 0) {
+      // limit can become 0 if offset == -limit and the history is requested from the end
+      message_ids = topic->ordered_messages_.get_history(topic->last_message_id_, from_message_id, offset, limit,
+                                                         left_tries == 0 /* && !only_local*/);
+    }
   }
   if (!message_ids.empty() || limit <= 0 || left_tries == 0) {
     return promise.set_value(
         td_->messages_manager_->get_messages_object(total_count, dialog_id, message_ids, true, "do_get_topic_history"));
   }
 
-  auto query_promise = PromiseCreator::lambda(
-      [actor_id = actor_id(this), dialog_id, generation = topic_list->generation_, saved_messages_topic_id,
-       from_message_id = initial_from_message_id, offset = initial_offset, limit = initial_limit, left_tries,
-       promise = std::move(promise)](Result<MessagesInfo> &&r_info) mutable {
-        send_closure(actor_id, &SavedMessagesManager::on_get_topic_history, dialog_id, generation,
-                     saved_messages_topic_id, from_message_id, offset, limit, left_tries, std::move(r_info),
-                     std::move(promise));
-      });
   if (from_the_end) {
     // load only 10 messages when repairing the last message
     limit = !promise ? max(limit, 10) : MAX_GET_HISTORY;
@@ -2131,6 +2140,14 @@ void SavedMessagesManager::do_get_topic_history(const TopicList *topic_list, con
     offset -= max_add;
     limit = MAX_GET_HISTORY;
   }
+  auto query_promise = PromiseCreator::lambda(
+      [actor_id = actor_id(this), dialog_id, generation = topic_list->generation_, saved_messages_topic_id,
+       from_message_id = initial_from_message_id, offset = initial_offset, limit = initial_limit, left_tries,
+       promise = std::move(promise)](Result<MessagesInfo> &&r_info) mutable {
+        send_closure(actor_id, &SavedMessagesManager::on_get_topic_history, dialog_id, generation,
+                     saved_messages_topic_id, from_message_id, offset, limit, left_tries, std::move(r_info),
+                     std::move(promise));
+      });
   td_->create_handler<GetSavedHistoryQuery>(std::move(query_promise))
       ->send(dialog_id, saved_messages_topic_id, from_message_id.get_next_server_message_id(), offset, limit);
 }
@@ -2470,10 +2487,7 @@ void SavedMessagesManager::read_all_monoforum_topic_reactions(DialogId dialog_id
 
 void SavedMessagesManager::get_monoforum_topic_revenue(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id,
                                                        Promise<td_api::object_ptr<td_api::starCount>> &&promise) {
-  auto *topic_list = get_topic_list(dialog_id);
-  if (topic_list == nullptr) {
-    return promise.set_error(400, "Topic not found");
-  }
+  TRY_RESULT_PROMISE(promise, topic_list, get_monoforum_topic_list(dialog_id));
   auto *topic = get_topic(topic_list, saved_messages_topic_id);
   if (topic == nullptr) {
     return promise.set_error(400, "Topic not found");
@@ -2488,10 +2502,7 @@ void SavedMessagesManager::get_monoforum_topic_revenue(DialogId dialog_id, Saved
 void SavedMessagesManager::toggle_monoforum_topic_nopaid_messages_exception(
     DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id, bool nopaid_messages_exception,
     bool refund_payments, Promise<Unit> &&promise) {
-  auto *topic_list = get_topic_list(dialog_id);
-  if (topic_list == nullptr) {
-    return promise.set_error(400, "Topic not found");
-  }
+  TRY_RESULT_PROMISE(promise, topic_list, get_monoforum_topic_list(dialog_id));
   auto *topic = get_topic(topic_list, saved_messages_topic_id);
   if (topic == nullptr) {
     return promise.set_error(400, "Topic not found");
@@ -2505,7 +2516,7 @@ void SavedMessagesManager::toggle_monoforum_topic_nopaid_messages_exception(
   if (!topic->is_changed_ && !refund_payments) {
     return promise.set_value(Unit());
   }
-  on_topic_changed(topic_list, topic, "read_all_monoforum_topic_reactions");
+  on_topic_changed(topic_list, topic, "toggle_monoforum_topic_nopaid_messages_exception");
 
   td_->create_handler<AddMonoforumNoPaidMessageExceptionQuery>(std::move(promise))
       ->send(dialog_id, std::move(input_user), !nopaid_messages_exception, refund_payments);

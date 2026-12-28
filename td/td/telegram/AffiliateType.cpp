@@ -28,6 +28,7 @@ Result<AffiliateType> AffiliateType::get_affiliate_type(Td *td, const td_api::ob
       if (!bot_data.can_be_edited) {
         return Status::Error(400, "The bot isn't owned");
       }
+      TRY_STATUS(td->user_manager_->get_input_user(user_id));
       return AffiliateType(DialogId(user_id));
     }
     case td_api::affiliateTypeChannel::ID: {
@@ -51,22 +52,6 @@ Result<AffiliateType> AffiliateType::get_affiliate_type(Td *td, const td_api::ob
 
 telegram_api::object_ptr<telegram_api::InputPeer> AffiliateType::get_input_peer(Td *td) const {
   return td->dialog_manager_->get_input_peer(dialog_id_, AccessRights::Read);
-}
-
-td_api::object_ptr<td_api::AffiliateType> AffiliateType::get_affiliate_type_object(Td *td) const {
-  switch (dialog_id_.get_type()) {
-    case DialogType::User:
-      if (td->dialog_manager_->get_my_dialog_id() == dialog_id_) {
-        return td_api::make_object<td_api::affiliateTypeCurrentUser>();
-      }
-      return td_api::make_object<td_api::affiliateTypeBot>(
-          td->user_manager_->get_user_id_object(dialog_id_.get_user_id(), "affiliateTypeBot"));
-    case DialogType::Channel:
-      return td_api::make_object<td_api::affiliateTypeChannel>(
-          td->dialog_manager_->get_chat_id_object(dialog_id_, "affiliateTypeChannel"));
-    default:
-      UNREACHABLE();
-  }
 }
 
 StringBuilder &operator<<(StringBuilder &string_builder, const AffiliateType &affiliate_type) {

@@ -18,7 +18,7 @@ namespace td {
 class Td;
 
 class SuggestedPostPrice {
-  enum class Type : int32 { None, Star, Ton };
+  enum class Type : int32 { None, Star, Ton, Size };
   Type type_ = Type::None;
   int64 amount_ = 0;
 
@@ -38,6 +38,10 @@ class SuggestedPostPrice {
 
   bool is_empty() const {
     return type_ == Type::None;
+  }
+
+  bool is_gram() const {
+    return type_ == Type::Ton;
   }
 
   telegram_api::object_ptr<telegram_api::StarsAmount> get_input_stars_amount() const;

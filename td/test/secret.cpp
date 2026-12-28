@@ -31,6 +31,7 @@
 
 #include "td/actor/actor.h"
 #include "td/actor/ConcurrentScheduler.h"
+#include "td/actor/SleepActor.h"
 
 #include "td/utils/algorithm.h"
 #include "td/utils/as.h"
@@ -84,6 +85,8 @@ class messages_getDhConfig {
 
 class InputUser {
  public:
+  virtual ~InputUser() = default;
+
   static tl_object_ptr<InputUser> fetch(TlBufferParser &p);
 };
 
@@ -92,12 +95,12 @@ class inputUser final : public InputUser {
   int64 user_id_{};
   int64 access_hash_{};
 
-  static const int32 ID = -668391402;
+  static const int32 ID = -233744186;
   inputUser() = default;
 
   explicit inputUser(TlBufferParser &p)
 #define FAIL(error) p.set_error(error)
-      : user_id_(TlFetchInt::parse(p))
+      : user_id_(TlFetchLong::parse(p))
       , access_hash_(TlFetchLong::parse(p))
 #undef FAIL
   {
@@ -199,6 +202,42 @@ class messages_sendEncrypted final {
   }
 };
 
+class messages_setEncryptedTyping final {
+ public:
+  tl_object_ptr<inputEncryptedChat> peer_;
+  bool typing_{};
+
+  messages_setEncryptedTyping() = default;
+  static const int32 ID = 2031374829;
+  explicit messages_setEncryptedTyping(TlBufferParser &p)
+      : peer_(TlFetchBoxed<TlFetchObject<inputEncryptedChat>, -247351839>::parse(p)), typing_(TlFetchBool::parse(p)) {
+  }
+};
+
+class messages_readEncryptedHistory final {
+ public:
+  tl_object_ptr<inputEncryptedChat> peer_;
+  int32 max_date_{};
+
+  messages_readEncryptedHistory() = default;
+  static const int32 ID = 2135648522;
+  explicit messages_readEncryptedHistory(TlBufferParser &p)
+      : peer_(TlFetchBoxed<TlFetchObject<inputEncryptedChat>, -247351839>::parse(p)), max_date_(TlFetchInt::parse(p)) {
+  }
+};
+
+class messages_discardEncryption final {
+ public:
+  int32 flags_{};
+  int32 chat_id_{};
+
+  messages_discardEncryption() = default;
+  static const int32 ID = -208425312;
+  explicit messages_discardEncryption(TlBufferParser &p)
+      : flags_(TlFetchInt::parse(p)), chat_id_(TlFetchInt::parse(p)) {
+  }
+};
+
 template <class F>
 static void downcast_call(TlBufferParser &p, F &&f) {
   auto id = p.fetch_int();
@@ -213,6 +252,12 @@ static void downcast_call(TlBufferParser &p, F &&f) {
       return f(*make_tl_object<messages_sendEncrypted>(p));
     case messages_sendEncryptedService::ID:
       return f(*make_tl_object<messages_sendEncryptedService>(p));
+    case messages_setEncryptedTyping::ID:
+      return f(*make_tl_object<messages_setEncryptedTyping>(p));
+    case messages_readEncryptedHistory::ID:
+      return f(*make_tl_object<messages_readEncryptedHistory>(p));
+    case messages_discardEncryption::ID:
+      return f(*make_tl_object<messages_discardEncryption>(p));
     default:
       LOG(ERROR) << "Unknown constructor " << id;
       UNREACHABLE();
@@ -275,7 +320,7 @@ class encryptedChat final {
       , key_fingerprint_(key_fingerprint) {
   }
 
-  static const int32 ID = -94974410;
+  static const int32 ID = 1643173063;
   int32 get_id() const {
     return ID;
   }
@@ -302,6 +347,43 @@ class encryptedChat final {
 };
 const int32 encryptedChat::ID;
 
+class encryptedChatWaiting final {
+ public:
+  int32 id_{};
+  int64 access_hash_{};
+  int32 date_{};
+  int64 admin_id_{};
+  int64 participant_id_{};
+
+  encryptedChatWaiting() = default;
+
+  encryptedChatWaiting(int32 id, int64 access_hash, int32 date, int64 admin_id, int64 participant_id)
+      : id_(id), access_hash_(access_hash), date_(date), admin_id_(admin_id), participant_id_(participant_id) {
+  }
+
+  static const int32 ID = 1722964307;
+  int32 get_id() const {
+    return ID;
+  }
+
+  void store(TlStorerCalcLength &s) const {
+    TlStoreBinary::store(id_, s);
+    TlStoreBinary::store(access_hash_, s);
+    TlStoreBinary::store(date_, s);
+    TlStoreBinary::store(admin_id_, s);
+    TlStoreBinary::store(participant_id_, s);
+  }
+
+  void store(TlStorerUnsafe &s) const {
+    TlStoreBinary::store(id_, s);
+    TlStoreBinary::store(access_hash_, s);
+    TlStoreBinary::store(date_, s);
+    TlStoreBinary::store(admin_id_, s);
+    TlStoreBinary::store(participant_id_, s);
+  }
+};
+const int32 encryptedChatWaiting::ID;
+
 class messages_sentEncryptedMessage final {
  public:
   int32 date_{};
@@ -324,6 +406,22 @@ class messages_sentEncryptedMessage final {
     TlStoreBinary::store(date_, s);
   }
 };
+
+// the classes above must be kept in sync with the scheme
+static_assert(messages_getDhConfig::ID == telegram_api::messages_getDhConfig::ID, "");
+static_assert(inputUser::ID == telegram_api::inputUser::ID, "");
+static_assert(messages_requestEncryption::ID == telegram_api::messages_requestEncryption::ID, "");
+static_assert(inputEncryptedChat::ID == telegram_api::inputEncryptedChat::ID, "");
+static_assert(messages_acceptEncryption::ID == telegram_api::messages_acceptEncryption::ID, "");
+static_assert(messages_sendEncryptedService::ID == telegram_api::messages_sendEncryptedService::ID, "");
+static_assert(messages_sendEncrypted::ID == telegram_api::messages_sendEncrypted::ID, "");
+static_assert(messages_setEncryptedTyping::ID == telegram_api::messages_setEncryptedTyping::ID, "");
+static_assert(messages_readEncryptedHistory::ID == telegram_api::messages_readEncryptedHistory::ID, "");
+static_assert(messages_discardEncryption::ID == telegram_api::messages_discardEncryption::ID, "");
+static_assert(messages_dhConfig::ID == telegram_api::messages_dhConfig::ID, "");
+static_assert(encryptedChatWaiting::ID == telegram_api::encryptedChatWaiting::ID, "");
+static_assert(encryptedChat::ID == telegram_api::encryptedChat::ID, "");
+static_assert(messages_sentEncryptedMessage::ID == telegram_api::messages_sentEncryptedMessage::ID, "");
 
 }  // namespace my_api
 
@@ -487,7 +585,6 @@ class FakeSecretChatContext final : public SecretChatActor::Context {
       , close_flag_(std::move(close_flag))
       , master_(std::move(master)) {
     secret_chat_db_ = std::make_shared<SecretChatDb>(key_value_, 1);
-    net_query_creator_.stop_check();  // :(
   }
   mtproto::DhCallback *dh_callback() final {
     return &fake_dh_callback_;
@@ -546,9 +643,11 @@ class FakeSecretChatContext final : public SecretChatActor::Context {
   void on_read_message(int64, Promise<>) final;
 
   void on_screenshot_taken(UserId user_id, MessageId message_id, int32 date, int64 random_id, Promise<> promise) final {
+    promise.set_value(Unit());
   }
   void on_set_ttl(UserId user_id, MessageId message_id, int32 date, int32 ttl, int64 random_id,
                   Promise<> promise) final {
+    promise.set_value(Unit());
   }
 
  private:
@@ -586,10 +685,13 @@ class Master final : public Actor {
     ActorOwn<SecretChatActor> actor_;
 
     void add_inbound_message(int32 chat_id, BufferSlice data, uint64 crc) {
+      if (is_closing_) {
+        return;
+      }
       CHECK(crc64(data.as_slice()) == crc);
       auto event = make_unique<log_event::InboundSecretMessage>();
       event->chat_id = chat_id;
-      event->date = 0;
+      event->date = 1;
       event->encrypted_message = std::move(data);
       event->promise = PromiseCreator::lambda(
           [actor_id = actor_id(this), chat_id, data = event->encrypted_message.copy(), crc](Result<> result) mutable {
@@ -605,6 +707,9 @@ class Master final : public Actor {
     }
 
     void send_message(tl_object_ptr<secret_api::DecryptedMessage> message) {
+      if (is_closing_) {
+        return;
+      }
       BufferSlice serialized_message(serialize(*message));
       auto resend_promise = PromiseCreator::lambda(
           [actor_id = actor_id(this), serialized_message = std::move(serialized_message)](Result<> result) mutable {
@@ -630,15 +735,73 @@ class Master final : public Actor {
       add_event(
           Event::delayed_closure(&SecretChatActor::send_message, std::move(message), nullptr, std::move(sync_promise)));
     }
-    int32 binlog_generation_ = 0;
+
+    void send_set_ttl_message(int32 ttl) {
+      add_event(
+          Event::delayed_closure(&SecretChatActor::send_set_ttl_message, ttl, Random::secure_int64(), Promise<>()));
+    }
+
+    void send_read_history(int32 date) {
+      add_event(Event::delayed_closure(&SecretChatActor::send_read_history, date, Promise<>()));
+    }
+
+    void send_open_message(int64 random_id) {
+      add_event(Event::delayed_closure(&SecretChatActor::send_open_message, random_id, Promise<>()));
+    }
+
+    void notify_screenshot_taken() {
+      add_event(Event::delayed_closure(&SecretChatActor::notify_screenshot_taken, Promise<>()));
+    }
+
+    void send_message_action() {
+      add_event(Event::delayed_closure(&SecretChatActor::send_message_action,
+                                       secret_api::make_object<secret_api::sendMessageTypingAction>()));
+    }
+
+    void delete_messages(vector<int64> random_ids) {
+      add_event(Event::delayed_closure(&SecretChatActor::delete_messages, std::move(random_ids), Promise<>()));
+    }
+
+    void delete_all_messages() {
+      add_event(Event::delayed_closure(&SecretChatActor::delete_all_messages, Promise<>()));
+    }
+
     void sync_binlog(int32 binlog_generation, Promise<> promise) {
       if (binlog_generation != binlog_generation_) {
         return promise.set_error("Binlog generation mismatch");
       }
       binlog_->force_sync(std::move(promise), "sync_binlog");
     }
+
+    void close_chat(bool is_already_discarded) {
+      if (is_closed_) {
+        return;
+      }
+      is_closing_ = true;
+      is_already_discarded_ = is_already_discarded;
+      send_close_chat();
+    }
+
+    void send_close_chat() {
+      if (is_already_discarded_) {
+        auto chat = telegram_api::make_object<telegram_api::encryptedChatDiscarded>();
+        chat->id_ = 123;
+        add_event(Event::delayed_closure(&SecretChatActor::update_chat, std::move(chat)));
+      } else {
+        add_event(Event::delayed_closure(&SecretChatActor::cancel_chat, false, false, Promise<>()));
+      }
+    }
+
     void on_closed() {
       LOG(INFO) << "CLOSED";
+      if (!*close_flag_) {
+        // the actor has stopped itself, because the chat was closed
+        CHECK(is_closing_);
+        is_closed_ = true;
+        cancel_timeout();
+        send_closure(parent_, &Master::on_chat_closed);
+        return;
+      }
       ready_ = false;
       *close_flag_ = false;
 
@@ -682,13 +845,28 @@ class Master final : public Actor {
                                unique_ptr<log_event::OutboundSecretMessage>(
                                    static_cast<log_event::OutboundSecretMessage *>(message.release())));
             break;
+          case log_event::SecretChatEvent::Type::CloseSecretChat:
+            send_closure_later(
+                actor_, &SecretChatActor::replay_close_chat,
+                unique_ptr<log_event::CloseSecretChat>(static_cast<log_event::CloseSecretChat *>(message.release())));
+            break;
+          case log_event::SecretChatEvent::Type::AcceptSecretChat:
+            send_closure_later(
+                actor_, &SecretChatActor::replay_accept_chat,
+                unique_ptr<log_event::AcceptSecretChat>(static_cast<log_event::AcceptSecretChat *>(message.release())));
+            break;
           default:
             UNREACHABLE();
         }
       };
       start_test();
       on_binlog_replay_finish();
+      if (is_closing_) {
+        // the request to close the chat could be lost
+        send_close_chat();
+      }
     }
+
     void on_binlog_replay_finish() {
       ready_ = true;
       LOG(INFO) << "Finish replay binlog";
@@ -698,12 +876,24 @@ class Master final : public Actor {
       }
       pending_events_.clear();
     }
+
     void start_test() {
       set_timeout_in(Random::fast(50, 99) * 0.3 / 50);
       events_cnt_ = 0;
     }
 
+    void restart() {
+      if (!actor_.get().is_alive()) {
+        // the actor has already stopped itself
+        return;
+      }
+      *close_flag_ = true;
+      actor_.reset();
+    }
+
    private:
+    int32 binlog_generation_ = 0;
+
     string name_;
 
     ActorId<Master> parent_;
@@ -715,6 +905,9 @@ class Master final : public Actor {
 
     std::vector<Event> pending_events_;
     bool ready_ = false;
+    bool is_closing_ = false;
+    bool is_already_discarded_ = false;
+    bool is_closed_ = false;
 
     bool is_active() {
       return !actor_.empty() && ready_;
@@ -739,8 +932,7 @@ class Master final : public Actor {
       } else {
         bad_cnt_ = 0;
       }
-      *close_flag_ = true;
-      actor_.reset();
+      restart();
     }
   };
 
@@ -751,12 +943,15 @@ class Master final : public Actor {
       return bob_;
     }
   }
+
   auto &from() {
     return get_by_id(get_link_token());
   }
+
   auto &to() {
     return get_by_id(3 - get_link_token());
   }
+
   void start_up() final {
     auto old_context = set_context(std::make_shared<Global>());
     alice_ = create_actor<SecretChatProxy>("SecretChatProxy alice", "alice", actor_shared(this, 1));
@@ -773,10 +968,9 @@ class Master final : public Actor {
     LOG(INFO) << "SecretChatId = " << id;
   }
 
-  static bool can_fail(NetQueryPtr &query) {
-    static int cnt = 20;
-    if (cnt > 0) {
-      cnt--;
+  bool can_fail(NetQueryPtr &query) {
+    if (reliable_query_cnt_ > 0) {
+      reliable_query_cnt_--;
       return false;
     }
     if (query->tl_constructor() == telegram_api::messages_sendEncrypted::ID ||
@@ -818,10 +1012,12 @@ class Master final : public Actor {
       this->process_net_query(std::move(object), std::move(query), std::move(callback));
     });
   }
+
   template <class T>
   void process_net_query(T &&object, NetQueryPtr query, ActorShared<NetQueryCallback> callback) {
     LOG(FATAL) << "Unsupported query: " << to_string(object);
   }
+
   void process_net_query(my_api::messages_getDhConfig &&get_dh_config, NetQueryPtr net_query,
                          ActorShared<NetQueryCallback> callback) {
     //LOG(INFO) << "Receive query " << to_string(get_dh_config);
@@ -836,16 +1032,23 @@ class Master final : public Actor {
     net_query->set_ok(std::move(answer));
     send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
   }
+
   void process_net_query(my_api::messages_requestEncryption &&request_encryption, NetQueryPtr net_query,
                          ActorShared<NetQueryCallback> callback) {
     CHECK(get_link_token() == 1);
-    send_closure(alice_.get_actor_unsafe()->actor_, &SecretChatActor::update_chat,
-                 make_tl_object<telegram_api::encryptedChatWaiting>(123, 321, 0, 1, 2));
     send_closure(bob_.get_actor_unsafe()->actor_, &SecretChatActor::update_chat,
                  make_tl_object<telegram_api::encryptedChatRequested>(0, false, 123, 321, 0, 1, 2,
                                                                       request_encryption.g_a_.clone()));
-    net_query->clear();
+
+    my_api::encryptedChatWaiting encrypted_chat(123, 321, 0, 1, 2);
+    auto storer = TLObjectStorer<my_api::encryptedChatWaiting>(encrypted_chat);
+    BufferSlice answer(storer.size());
+    auto real_size = storer.store(answer.as_mutable_slice().ubegin());
+    CHECK(real_size == answer.size());
+    net_query->set_ok(std::move(answer));
+    send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
   }
+
   void process_net_query(my_api::messages_acceptEncryption &&request_encryption, NetQueryPtr net_query,
                          ActorShared<NetQueryCallback> callback) {
     CHECK(get_link_token() == 2);
@@ -863,65 +1066,257 @@ class Master final : public Actor {
     send_closure(alice_, &SecretChatProxy::start_test);
     send_closure(bob_, &SecretChatProxy::start_test);
     send_ping(1, 5000);
-    set_timeout_in(1);
+    set_timeout_in(TICK_TIME);
   }
+
   void timeout_expired() final {
-    send_message(1, "oppa");
-    send_message(2, "appo");
-    set_timeout_in(1);
+    for (auto &it : unreceived_messages_) {
+      if (++it.second > MAX_UNRECEIVED_TICKS) {
+        *status_ = Status::Error(PSLICE() << "Sent message " << it.first << " wasn't received");
+        Scheduler::instance()->finish();
+        return;
+      }
+    }
+    for (auto &it : unreported_messages_) {
+      if (++it.second > MAX_UNRECEIVED_TICKS) {
+        *status_ =
+            Status::Error(PSLICE() << "Result of sending of received message " << it.first << " wasn't reported");
+        Scheduler::instance()->finish();
+        return;
+      }
+    }
+    if (close_chat_id_ != 0 && unreceived_messages_.empty()) {
+      // all sent messages were received, so the chat can be closed
+      is_closing_ = true;
+      send_closure(get_by_id(close_chat_id_), &SecretChatProxy::close_chat, false);
+      return;
+    }
+    for (int i = 0; i < MESSAGES_PER_TICK; i++) {
+      auto random_id_1 = send_message(1, "oppa");
+      auto random_id_2 = send_message(2, "appo");
+      if (Random::fast(0, i) == 0) {
+        // choose a random message among the messages sent during the tick
+        last_random_ids_[0] = random_id_1;
+        last_random_ids_[1] = random_id_2;
+      }
+    }
+    do_random_action(1);
+    do_random_action(2);
+    set_timeout_in(TICK_TIME);
   }
+
+  void do_random_action(int32 id) {
+    auto &proxy = get_by_id(id);
+    switch (Random::fast(0, 6)) {
+      case 0:
+        send_closure(proxy, &SecretChatProxy::send_set_ttl_message, Random::fast(0, 10));
+        break;
+      case 1:
+        send_closure(proxy, &SecretChatProxy::send_read_history, ++read_history_date_);
+        break;
+      case 2:
+        // a message recently sent by the other party
+        send_closure(proxy, &SecretChatProxy::send_open_message, last_random_ids_[2 - id]);
+        break;
+      case 3:
+        send_closure(proxy, &SecretChatProxy::notify_screenshot_taken);
+        break;
+      case 4:
+        send_closure(proxy, &SecretChatProxy::send_message_action);
+        break;
+      case 5:
+        // a recently sent message, which isn't a ping
+        send_closure(proxy, &SecretChatProxy::delete_messages, vector<int64>{last_random_ids_[id - 1]});
+        on_sent_message_deleted(last_random_ids_[id - 1]);
+        break;
+      case 6:
+        send_closure(proxy, &SecretChatProxy::delete_all_messages);
+        on_sent_messages_deleted(id);
+        // the last ping is deleted if it isn't sent yet
+        resend_ping(id);
+        break;
+      default:
+        UNREACHABLE();
+    }
+  }
+
+  void resend_ping(int32 id) {
+    if (last_sent_ping_id_ == id) {
+      send_ping(id, last_sent_ping_cnt_);
+    }
+  }
+
+  void on_flush_history(Promise<> promise) {
+    promise.set_value(Unit());
+    auto id = narrow_cast<int32>(get_link_token());
+    on_sent_messages_deleted(id);
+    // the last ping is deleted if it isn't sent yet
+    resend_ping(id);
+  }
+
+  void on_sent_message_deleted(int64 random_id) {
+    // the message can be deleted before it is received by the other party
+    auto it = sent_messages_.find(random_id);
+    if (it != sent_messages_.end()) {
+      it->second.is_deleted = true;
+      unreceived_messages_.erase(random_id);
+      // the result of sending of a deleted message isn't reported
+      unreported_messages_.erase(random_id);
+    }
+  }
+
+  void on_sent_messages_deleted(int32 id) {
+    // all messages recently sent by the party can be deleted before they are received by the other party
+    flush_generations_[id - 1]++;
+    for (auto it = unreceived_messages_.begin(); it != unreceived_messages_.end();) {
+      if (sent_messages_[it->first].id == id && it->second < MAX_DELETABLE_TICKS) {
+        it = unreceived_messages_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // the result of sending of recently received messages can be not reported if they are deleted
+    for (auto it = unreported_messages_.begin(); it != unreported_messages_.end();) {
+      if (sent_messages_[it->first].id == id && it->second < MAX_DELETABLE_TICKS) {
+        it = unreported_messages_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   void send_ping(int32 id, int cnt) {
+    last_sent_ping_id_ = id;
+    last_sent_ping_cnt_ = cnt;
     if (cnt % 200 == 0) {
-      LOG(ERROR) << "Send ping " << tag("id", id) << tag("cnt", cnt);
+      LOG(WARNING) << "Send ping " << tag("id", id) << tag("cnt", cnt);
     } else {
       LOG(INFO) << "Send ping " << tag("id", id) << tag("cnt", cnt);
     }
     string text = PSTRING() << "PING: " << cnt;
     send_message(id, std::move(text));
   }
-  void send_message(int32 id, string text) {
+
+  int64 send_message(int32 id, string text) {
+    if (is_closing_) {
+      return 0;
+    }
     auto random_id = Random::secure_int64();
     LOG(INFO) << "Send message: " << tag("id", id) << tag("text", text) << tag("random_id", random_id);
-    sent_messages_[random_id] = Message{id, text};
+    auto &message = sent_messages_[random_id];
+    message.id = id;
+    message.text = text;
+    message.flush_generation = flush_generations_[id - 1];
     send_closure(get_by_id(id), &SecretChatProxy::send_message,
                  secret_api::make_object<secret_api::decryptedMessage>(0, false, random_id, 0, text, Auto(), Auto(),
                                                                        Auto(), Auto(), 0));
+    return random_id;
   }
+
+  void process_net_query(my_api::messages_setEncryptedTyping &&set_typing, NetQueryPtr net_query,
+                         ActorShared<NetQueryCallback> callback) {
+    send_bool_true(std::move(net_query), std::move(callback));
+  }
+
+  void process_net_query(my_api::messages_readEncryptedHistory &&read_history, NetQueryPtr net_query,
+                         ActorShared<NetQueryCallback> callback) {
+    send_bool_true(std::move(net_query), std::move(callback));
+  }
+
+  void process_net_query(my_api::messages_discardEncryption &&discard_encryption, NetQueryPtr net_query,
+                         ActorShared<NetQueryCallback> callback) {
+    if (!is_restarted_while_closing_) {
+      // restart the actor before it receives the answer to check that the chat is closed after the restart
+      is_restarted_while_closing_ = true;
+      net_query->set_error_canceled();
+      send_closure(from(), &SecretChatProxy::restart);
+      return;
+    }
+    send_bool_true(std::move(net_query), std::move(callback));
+    send_closure(to(), &SecretChatProxy::close_chat, true);
+  }
+
+  static void send_bool_true(NetQueryPtr net_query, ActorShared<NetQueryCallback> callback) {
+    BufferSlice answer(4);
+    as<int32>(answer.as_mutable_slice().begin()) = -1720552011;  // boolTrue
+    net_query->set_ok(std::move(answer));
+    send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
+  }
+
   void process_net_query(my_api::messages_sendEncryptedService &&message, NetQueryPtr net_query,
                          ActorShared<NetQueryCallback> callback) {
     process_net_query_send_encrypted(std::move(message.data_), std::move(net_query), std::move(callback));
   }
+
   void process_net_query(my_api::messages_sendEncrypted &&message, NetQueryPtr net_query,
                          ActorShared<NetQueryCallback> callback) {
     process_net_query_send_encrypted(std::move(message.data_), std::move(net_query), std::move(callback));
   }
+
   void process_net_query_send_encrypted(BufferSlice data, NetQueryPtr net_query,
                                         ActorShared<NetQueryCallback> callback) {
     BufferSlice answer(8);
     answer.as_mutable_slice().fill(0);
     as<int32>(answer.as_mutable_slice().begin()) = static_cast<int32>(my_api::messages_sentEncryptedMessage::ID);
     net_query->set_ok(std::move(answer));
-    send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
+    // the answer can be received after the message is delivered and acknowledged by the other party
+    create_actor<SleepActor>("DelayedSendEncryptedResult", Random::fast(0, 50) * 0.001,
+                             [net_query = std::move(net_query), callback = std::move(callback)]() mutable {
+                               send_closure(std::move(callback), &NetQueryCallback::on_result, std::move(net_query));
+                             })
+        .release();
 
     // We can't loose updates yet :(
     auto crc = crc64(data.as_slice());
-    LOG(INFO) << "Send SecretChatProxy::add_inbound_message" << tag("crc", crc);
-    send_closure(to(), &SecretChatProxy::add_inbound_message, narrow_cast<int32>(3 - get_link_token()), std::move(data),
-                 crc);
+    auto chat_id = narrow_cast<int32>(3 - get_link_token());
+    if (Random::fast(0, 9) == 0) {
+      // deliver the update twice
+      add_inbound_message_later(chat_id, data.copy(), crc, Random::fast(0, 100) * 0.001);
+    }
+    if (Random::fast(0, 19) == 0) {
+      // deliver the update after the next updates
+      add_inbound_message_later(chat_id, std::move(data), crc, Random::fast(1, 20) * 0.001);
+    } else {
+      LOG(INFO) << "Send SecretChatProxy::add_inbound_message" << tag("crc", crc);
+      send_closure(to(), &SecretChatProxy::add_inbound_message, chat_id, std::move(data), crc);
+    }
   }
 
-  int32 last_ping_ = std::numeric_limits<int32>::max();
-  void on_inbound_message(string message, Promise<> promise) {
+  void add_inbound_message_later(int32 chat_id, BufferSlice data, uint64 crc, double delay) {
+    LOG(INFO) << "Send SecretChatProxy::add_inbound_message" << tag("crc", crc) << tag("delay", delay);
+    create_actor<SleepActor>("DelayedInboundMessage", delay,
+                             [proxy_id = to().get(), chat_id, data = std::move(data), crc]() mutable {
+                               send_closure(proxy_id, &SecretChatProxy::add_inbound_message, chat_id, std::move(data),
+                                            crc);
+                             })
+        .release();
+  }
+
+  void on_inbound_message(int64 random_id, string message, Promise<> promise) {
     promise.set_value(Unit());
     LOG(INFO) << "Receive inbound message: " << message << " " << get_link_token();
+    auto it = sent_messages_.find(random_id);
+    CHECK(it != sent_messages_.end());
+    CHECK(it->second.id == narrow_cast<int32>(3 - get_link_token()));
+    CHECK(it->second.text == message);
+    if (!it->second.is_received && !it->second.is_send_result_reported && !it->second.is_deleted &&
+        it->second.flush_generation == flush_generations_[it->second.id - 1]) {
+      // the result of sending of the message must be reported to the sender
+      unreported_messages_.emplace(random_id, 0);
+    }
+    it->second.is_received = true;
+    unreceived_messages_.erase(random_id);
+
     int32 cnt;
     int x = std::sscanf(message.c_str(), "PING: %d", &cnt);
     if (x != 1) {
       return;
     }
     if (cnt == 0) {
-      Scheduler::instance()->finish();
-      *status_ = Status::OK();
+      if (close_chat_id_ == 0) {
+        // the chat will be closed after all sent messages are received
+        close_chat_id_ = narrow_cast<int32>(get_link_token());
+      }
       return;
     }
     if (cnt >= last_ping_) {
@@ -930,6 +1325,7 @@ class Master final : public Actor {
     last_ping_ = cnt;
     send_ping(narrow_cast<int32>(get_link_token()), cnt - 1);
   }
+
   void on_send_message_error(int64 random_id, Status error, Promise<> promise) {
     promise.set_value(Unit());
     LOG(INFO) << "Receive send message error: " << tag("random_id", random_id) << error;
@@ -939,10 +1335,16 @@ class Master final : public Actor {
       return;
     }
     CHECK(it != sent_messages_.end());
+    it->second.is_send_result_reported = true;
+    unreported_messages_.erase(random_id);
+    // the message is deleted and sent again as a new message
+    it->second.is_deleted = true;
+    unreceived_messages_.erase(random_id);
     auto message = it->second;
     // sent_messages_.erase(it);
     send_message(message.id, message.text);
   }
+
   void on_send_message_ok(int64 random_id, Promise<> promise) {
     promise.set_value(Unit());
     LOG(INFO) << "Receive send message ok: " << tag("random_id", random_id);
@@ -952,18 +1354,64 @@ class Master final : public Actor {
       return;
     }
     CHECK(it != sent_messages_.end());
+    it->second.is_send_result_reported = true;
+    unreported_messages_.erase(random_id);
     // sent_messages_.erase(it);
+    const auto &message = it->second;
+    if (!message.is_received && !message.is_deleted && message.flush_generation == flush_generations_[message.id - 1]) {
+      // the message must be received by the other party
+      unreceived_messages_.emplace(random_id, 0);
+    }
   }
 
  private:
+  // messages are sent and random actions are done once in TICK_TIME seconds
+  static constexpr double TICK_TIME = 0.1;
+  static constexpr int MESSAGES_PER_TICK = 4;
+  // a message must be received in MAX_UNRECEIVED_TICKS ticks after it was reported as sent;
+  // the limit must be big enough to tolerate delays of the test process, for example, by CPU throttling
+  static constexpr int32 MAX_UNRECEIVED_TICKS = 100;
+  // messages, which were reported as sent less than MAX_DELETABLE_TICKS ticks ago, can be deleted by
+  // the sender before they are received
+  static constexpr int32 MAX_DELETABLE_TICKS = 2;
+
   Status *status_;
   ActorOwn<SecretChatProxy> alice_;
   ActorOwn<SecretChatProxy> bob_;
   struct Message {
-    int32 id;
+    int32 id = 0;
     string text;
+    int32 flush_generation = 0;
+    bool is_received = false;
+    bool is_deleted = false;
+    bool is_send_result_reported = false;
   };
   std::map<int64, Message> sent_messages_;
+  // random_id -> number of ticks passed since the message was reported as sent
+  std::map<int64, int32> unreceived_messages_;
+  // random_id -> number of ticks passed since the message was received by the other party
+  std::map<int64, int32> unreported_messages_;
+
+  int32 flush_generations_[2] = {0, 0};
+  bool is_closing_ = false;
+  int32 close_chat_id_ = 0;
+  int32 closed_chat_count_ = 0;
+  int32 last_ping_ = std::numeric_limits<int32>::max();
+  int32 reliable_query_cnt_ = 20;
+  // random_id of a message sent by the party during the last tick, which isn't a ping
+  int64 last_random_ids_[2] = {0, 0};
+  int32 read_history_date_ = 0;
+  int32 last_sent_ping_id_ = 0;
+  int last_sent_ping_cnt_ = 0;
+  bool is_restarted_while_closing_ = false;
+
+  void on_chat_closed() {
+    closed_chat_count_++;
+    if (closed_chat_count_ == 2) {
+      Scheduler::instance()->finish();
+      *status_ = Status::OK();
+    }
+  }
 
   void hangup_shared() final {
     LOG(INFO) << "Receive hang up: " << get_link_token();
@@ -977,7 +1425,7 @@ void FakeSecretChatContext::send_net_query(NetQueryPtr query, ActorShared<NetQue
 void FakeSecretChatContext::on_inbound_message(UserId user_id, MessageId message_id, int32 date,
                                                unique_ptr<EncryptedFile> file,
                                                tl_object_ptr<secret_api::decryptedMessage> message, Promise<> promise) {
-  send_closure(master_, &Master::on_inbound_message, message->message_, std::move(promise));
+  send_closure(master_, &Master::on_inbound_message, message->random_id_, message->message_, std::move(promise));
 }
 void FakeSecretChatContext::on_send_message_error(int64 random_id, Status error, Promise<> promise) {
   send_closure(master_, &Master::on_send_message_error, random_id, std::move(error), std::move(promise));
@@ -992,15 +1440,14 @@ void FakeSecretChatContext::on_delete_messages(std::vector<int64> random_id, Pro
   promise.set_value(Unit());
 }
 void FakeSecretChatContext::on_flush_history(bool, MessageId, Promise<> promise) {
-  promise.set_error("Unsupported");
+  send_closure(master_, &Master::on_flush_history, std::move(promise));
 }
 void FakeSecretChatContext::on_read_message(int64, Promise<> promise) {
-  promise.set_error("Unsupported");
+  promise.set_value(Unit());
 }
 
 TEST(Secret, go) {
-  return;
-  ConcurrentScheduler sched(0, 0);
+  ConcurrentScheduler sched(0);
 
   Status result;
   sched.create_actor_unsafe<Master>(0, "HandshakeTestActor", &result).release();

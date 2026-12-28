@@ -37,6 +37,7 @@
 #include "td/utils/NullLog.h"
 #include "td/utils/port/detail/NativeFd.h"
 #include "td/utils/TsLog.h"
+#include "td/utils/utf8.h"
 
 #include <atomic>
 #include <map>
@@ -78,7 +79,14 @@ Status Logging::set_current_stream(td_api::object_ptr<td_api::LogStream> stream)
       }
       auto redirect_stderr = file_stream->redirect_stderr_;
 
-      TRY_STATUS(file_log.init(file_stream->path_, max_log_file_size, redirect_stderr));
+      auto status = file_log.init(file_stream->path_, max_log_file_size, redirect_stderr);
+      if (status.is_error()) {
+        if (!check_utf8(status.message())) {
+          // the error can contain the log file path, which isn't required to be encoded in UTF-8
+          return Status::Error("Failed to open the log file");
+        }
+        return status;
+      }
       std::atomic_thread_fence(std::memory_order_release);  // better than nothing
       log_interface = &ts_log;
       return Status::OK();
@@ -101,7 +109,9 @@ Result<td_api::object_ptr<td_api::LogStream>> Logging::get_current_stream() {
     return td_api::make_object<td_api::logStreamEmpty>();
   }
   if (log_interface == &ts_log) {
-    return td_api::make_object<td_api::logStreamFile>(file_log.get_path().str(), file_log.get_rotate_threshold(),
+    auto path = file_log.get_path();
+    return td_api::make_object<td_api::logStreamFile>(check_utf8(path) ? path.str() : string(),
+                                                      file_log.get_rotate_threshold(),
                                                       file_log.get_redirect_stderr());
   }
   return Status::Error("Log stream is unrecognized");

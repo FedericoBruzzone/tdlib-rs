@@ -451,6 +451,11 @@ TEST(VirtualFileSystem, locks) {
   fd.lock(td::FileFd::LockFlags::Unlock, name, 1).ensure();
   fd2.lock(td::FileFd::LockFlags::Write, name, 1).ensure();
   fd2.lock(td::FileFd::LockFlags::Unlock, name, 1).ensure();
+
+  auto fd3 = td::FileFd::open_locked(name, td::FileFd::Write, 1).move_as_ok();
+  ASSERT_TRUE(td::FileFd::open_locked(name, td::FileFd::Write, 1).is_error());
+  fd3.lock(td::FileFd::LockFlags::Unlock, name, 1).ensure();
+  td::FileFd::open_locked(name, td::FileFd::Write, 1).move_as_ok().lock(td::FileFd::LockFlags::Unlock, name, 1).ensure();
   fd.sync().ensure();
   fd.sync_barrier().ensure();
 }

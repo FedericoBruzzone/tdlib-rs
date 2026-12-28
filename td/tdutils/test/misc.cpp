@@ -4,6 +4,7 @@
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 //
+#include "td/utils/Action.h"
 #include "td/utils/algorithm.h"
 #include "td/utils/as.h"
 #include "td/utils/base64.h"
@@ -562,7 +563,7 @@ TEST(Misc, to_integer) {
   ASSERT_TRUE(td::to_integer_safe<td::uint64>("-12345678910111213").is_error());
 }
 
-static void test_to_double_one(td::CSlice str, td::Slice expected, int precision = 6) {
+static void test_to_double_one(td::Slice str, td::Slice expected, int precision = 6) {
   auto result = PSTRING() << td::StringBuilder::FixedDouble(to_double(str), precision);
   if (expected != result) {
     LOG(ERROR) << "To double conversion failed: have " << str << ", expected " << expected << ", parsed "
@@ -714,7 +715,7 @@ TEST(Misc, to_wstring) {
 }
 #endif
 
-static void test_check_utf8(td::CSlice str, bool result) {
+static void test_check_utf8(td::Slice str, bool result) {
   ASSERT_EQ(result, td::check_utf8(str));
 }
 
@@ -1591,4 +1592,35 @@ TEST(UniqueValuePtr, Basic) {
   auto d = c;
   ASSERT_TRUE(c == d);
   ASSERT_TRUE(6 == **d);
+}
+
+TEST(Misc, Action) {
+  td::Action<void()> empty_action;
+  ASSERT_TRUE(!empty_action);
+
+  int result = 0;
+  td::Action<int(td::unique_ptr<int>)> action = [value = td::make_unique<int>(5), &result](td::unique_ptr<int> x) {
+    result = *value + *x;
+    return result;
+  };
+  ASSERT_TRUE(static_cast<bool>(action));
+  auto moved_action = std::move(action);
+  ASSERT_TRUE(!action);
+  ASSERT_TRUE(static_cast<bool>(moved_action));
+  ASSERT_EQ(7, moved_action(td::make_unique<int>(2)));
+  ASSERT_EQ(7, result);
+  ASSERT_TRUE(!moved_action);
+
+  td::vector<td::SimpleAction> actions;
+  actions.emplace_back([&result] { result *= 2; });
+  actions.emplace_back([&result, &actions] {
+    result += 1;
+    actions.emplace_back([&result] { result = 0; });
+  });
+  td::run_actions(actions);
+  ASSERT_EQ(15, result);
+  ASSERT_EQ(1u, actions.size());
+  td::run_actions(actions);
+  ASSERT_EQ(0, result);
+  ASSERT_TRUE(actions.empty());
 }

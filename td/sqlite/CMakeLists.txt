@@ -37,6 +37,7 @@ endif()
 
 target_compile_definitions(tdsqlite PRIVATE
   -DOMIT_MEMLOCK
+  -DSQLCIPHER_OMIT_LOG
   -DSQLITE_DEFAULT_MEMSTATUS=0
   -DSQLITE_DEFAULT_RECURSIVE_TRIGGERS=1
   -DSQLITE_DEFAULT_SYNCHRONOUS=1
@@ -71,7 +72,7 @@ if (GCC OR CLANG)
     target_compile_options(tdsqlite PRIVATE -Wno-return-local-addr -Wno-stringop-overflow)
   endif()
 elseif (MSVC)
-  target_compile_options(tdsqlite PRIVATE /wd4996)
+  target_compile_options(tdsqlite PRIVATE /wd4996 /wd4267)
 endif()
 
 if (TDSQLITE_ENABLE_INSTALL)

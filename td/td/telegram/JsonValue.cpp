@@ -15,6 +15,7 @@
 #include "td/utils/misc.h"
 #include "td/utils/utf8.h"
 
+#include <limits>
 #include <utility>
 
 namespace td {
@@ -46,6 +47,9 @@ static td_api::object_ptr<td_api::JsonValue> get_json_value_object(const JsonVal
 
 Result<td_api::object_ptr<td_api::JsonValue>> get_json_value(MutableSlice json) {
   TRY_RESULT(json_value, json_decode(json));
+  if (!is_valid_utf8_json_value(json_value)) {
+    return Status::Error(400, "JSON strings must be encoded in UTF-8");
+  }
   return get_json_value_object(json_value);
 }
 
@@ -121,9 +125,12 @@ tl_object_ptr<telegram_api::JSONValue> convert_json_value(td_api::object_ptr<td_
     case td_api::jsonValueArray::ID:
       return telegram_api::make_object<telegram_api::jsonArray>(
           transform(std::move(static_cast<td_api::jsonValueArray *>(json_value.get())->values_), convert_json_value));
-    case td_api::jsonValueObject::ID:
-      return telegram_api::make_object<telegram_api::jsonObject>(transform(
-          std::move(static_cast<td_api::jsonValueObject *>(json_value.get())->members_), convert_json_value_member));
+    case td_api::jsonValueObject::ID: {
+      auto &members = static_cast<td_api::jsonValueObject *>(json_value.get())->members_;
+      td::remove_if(members, [](const auto &member) { return member == nullptr; });
+      return telegram_api::make_object<telegram_api::jsonObject>(
+          transform(std::move(members), convert_json_value_member));
+    }
     default:
       UNREACHABLE();
       return nullptr;
@@ -208,7 +215,21 @@ bool get_json_value_bool(telegram_api::object_ptr<telegram_api::JSONValue> &&jso
 int32 get_json_value_int(telegram_api::object_ptr<telegram_api::JSONValue> &&json_value, Slice name) {
   CHECK(json_value != nullptr);
   if (json_value->get_id() == telegram_api::jsonNumber::ID) {
-    return static_cast<int32>(static_cast<const telegram_api::jsonNumber *>(json_value.get())->value_);
+    auto value = static_cast<const telegram_api::jsonNumber *>(json_value.get())->value_;
+    if (value > static_cast<double>(std::numeric_limits<int32>::min()) - 1.0 &&
+        value < static_cast<double>(std::numeric_limits<int32>::max()) + 1.0) {
+      return static_cast<int32>(value);
+    }
+    if (value > 0) {
+      LOG(ERROR) << "Receive too big Integer as " << name << ": " << to_string(json_value);
+      return std::numeric_limits<int32>::max();
+    }
+    if (value < 0) {
+      LOG(ERROR) << "Receive too small Integer as " << name << ": " << to_string(json_value);
+      return std::numeric_limits<int32>::min();
+    }
+    LOG(ERROR) << "Expected Integer as " << name << ", but found " << to_string(json_value);
+    return 0;
   }
   LOG(ERROR) << "Expected Integer as " << name << ", but found " << to_string(json_value);
   return 0;
@@ -220,7 +241,21 @@ int64 get_json_value_long(telegram_api::object_ptr<telegram_api::JSONValue> &&js
     return to_integer<int64>(static_cast<const telegram_api::jsonString *>(json_value.get())->value_);
   }
   if (json_value->get_id() == telegram_api::jsonNumber::ID) {
-    return static_cast<int64>(static_cast<const telegram_api::jsonNumber *>(json_value.get())->value_);
+    auto value = static_cast<const telegram_api::jsonNumber *>(json_value.get())->value_;
+    if (value >= static_cast<double>(std::numeric_limits<int64>::min()) &&
+        value < static_cast<double>(std::numeric_limits<int64>::max())) {
+      return static_cast<int64>(value);
+    }
+    if (value > 0) {
+      LOG(ERROR) << "Receive too big Long as " << name << ": " << to_string(json_value);
+      return std::numeric_limits<int64>::max();
+    }
+    if (value < 0) {
+      LOG(ERROR) << "Receive too small Long as " << name << ": " << to_string(json_value);
+      return std::numeric_limits<int64>::min();
+    }
+    LOG(ERROR) << "Expected Long as " << name << ", but found " << to_string(json_value);
+    return 0;
   }
   LOG(ERROR) << "Expected Long as " << name << ", but found " << to_string(json_value);
   return 0;

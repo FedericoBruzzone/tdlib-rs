@@ -16,6 +16,7 @@
 #include "td/utils/SliceBuilder.h"
 #include "td/utils/StackAllocator.h"
 #include "td/utils/StringBuilder.h"
+#include "td/utils/utf8.h"
 
 #include <utility>
 
@@ -41,7 +42,11 @@ static std::pair<td_api::object_ptr<td_api::Function>, string> to_request(Slice 
 
   string extra;
   if (json_value.get_object().has_field("@extra")) {
-    extra = json_encode<string>(json_value.get_object().extract_field("@extra"));
+    auto extra_value = json_value.get_object().extract_field("@extra");
+    if (!is_valid_utf8_json_value(extra_value)) {
+      return {get_return_error_function("Strings must be encoded in UTF-8"), string()};
+    }
+    extra = json_encode<string>(extra_value);
   }
 
   td_api::object_ptr<td_api::Function> func;
@@ -54,6 +59,12 @@ static std::pair<td_api::object_ptr<td_api::Function>, string> to_request(Slice 
 }
 
 static string from_response(const td_api::Object &object, const string &extra, int client_id) {
+  if (object.get_id() == td_api::error::ID) {
+    const auto &error = static_cast<const td_api::error &>(object);
+    if (!check_utf8(error.message_)) {
+      return from_response(td_api::error(error.code_, "Strings must be encoded in UTF-8"), extra, client_id);
+    }
+  }
   auto buf = StackAllocator::alloc(1 << 18);
   JsonBuilder jb(StringBuilder(buf.as_slice(), true), -1);
   jb.enter_value() << ToJson(object);

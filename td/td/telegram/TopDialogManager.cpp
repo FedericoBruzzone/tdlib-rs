@@ -280,9 +280,7 @@ void TopDialogManager::get_top_dialogs(TopDialogCategory category, int32 limit,
   if (category == TopDialogCategory::Size) {
     return promise.set_error(400, "Top chat category must be non-empty");
   }
-  if (limit <= 0) {
-    return promise.set_error(400, "Limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   if (!is_enabled_) {
     return promise.set_error(400, "Top chat computation is disabled");
   }
@@ -337,7 +335,12 @@ void TopDialogManager::update_rating_e_decay() {
   if (td_->auth_manager_->is_bot()) {
     return;
   }
-  rating_e_decay_ = narrow_cast<int32>(G()->get_option_integer("rating_e_decay", rating_e_decay_));
+  auto rating_e_decay = G()->get_option_integer("rating_e_decay", rating_e_decay_);
+  if (rating_e_decay <= 0) {
+    LOG(ERROR) << "Receive invalid rating_e_decay = " << rating_e_decay;
+    return;
+  }
+  rating_e_decay_ = narrow_cast<int32>(rating_e_decay);
 }
 
 template <class StorerT>
@@ -595,7 +598,7 @@ void TopDialogManager::do_save_top_dialogs() {
     if (G()->use_chat_info_database()) {
       auto top_dialog_category = TopDialogCategory(top_dialog_category_i);
       auto key = PSTRING() << "top_dialogs#" << get_top_dialog_category_name(top_dialog_category);
-      G()->td_db()->get_binlog_pmc()->set(key, log_event_store(top_dialogs).as_slice().str());
+      G()->td_db()->get_binlog_pmc()->set(key, log_event_store(top_dialogs, false).as_slice().str());
     }
   }
   db_sync_state_ = SyncState::Ok;
@@ -611,7 +614,7 @@ void TopDialogManager::tear_down() {
 }
 
 void TopDialogManager::init() {
-  if (td_->auth_manager_ == nullptr || !td_->auth_manager_->is_authorized()) {
+  if (td_->auth_manager_ == nullptr || !td_->auth_manager_->is_authorized() || td_->auth_manager_->is_bot()) {
     return;
   }
 

@@ -17,6 +17,7 @@
 #include "td/telegram/CommunityId.h"
 #include "td/telegram/CommunityManager.h"
 #include "td/telegram/Dependencies.h"
+#include "td/telegram/EphemeralMessageId.h"
 #include "td/telegram/FileReferenceManager.h"
 #include "td/telegram/files/FileManager.h"
 #include "td/telegram/files/FileType.h"
@@ -30,6 +31,7 @@
 #include "td/telegram/misc.h"
 #include "td/telegram/OptionManager.h"
 #include "td/telegram/ReportReason.h"
+#include "td/telegram/SavedMessagesManager.h"
 #include "td/telegram/SecretChatId.h"
 #include "td/telegram/SecretChatsManager.h"
 #include "td/telegram/StickerPhotoSize.h"
@@ -87,7 +89,6 @@ class CheckUsernameQuery final : public Td::ResultHandler {
 class CheckChannelUsernameQuery final : public Td::ResultHandler {
   Promise<bool> promise_;
   ChannelId channel_id_;
-  string username_;
 
  public:
   explicit CheckChannelUsernameQuery(Promise<bool> &&promise) : promise_(std::move(promise)) {
@@ -509,30 +510,7 @@ class ReportPeerQuery final : public Td::ResultHandler {
 
     auto ptr = result_ptr.move_as_ok();
     LOG(INFO) << "Receive result for ReportPeerQuery: " << to_string(ptr);
-    switch (ptr->get_id()) {
-      case telegram_api::reportResultReported::ID:
-        return promise_.set_value(td_api::make_object<td_api::reportChatResultOk>());
-      case telegram_api::reportResultChooseOption::ID: {
-        auto options = telegram_api::move_object_as<telegram_api::reportResultChooseOption>(ptr);
-        if (options->options_.empty()) {
-          return promise_.set_value(td_api::make_object<td_api::reportChatResultOk>());
-        }
-        vector<td_api::object_ptr<td_api::reportOption>> report_options;
-        for (auto &option : options->options_) {
-          report_options.push_back(
-              td_api::make_object<td_api::reportOption>(option->option_.as_slice().str(), option->text_));
-        }
-        return promise_.set_value(
-            td_api::make_object<td_api::reportChatResultOptionRequired>(options->title_, std::move(report_options)));
-      }
-      case telegram_api::reportResultAddComment::ID: {
-        auto option = telegram_api::move_object_as<telegram_api::reportResultAddComment>(ptr);
-        return promise_.set_value(td_api::make_object<td_api::reportChatResultTextRequired>(
-            option->option_.as_slice().str(), option->optional_));
-      }
-      default:
-        UNREACHABLE();
-    }
+    promise_.set_value(DialogManager::get_report_chat_result_object(std::move(ptr)));
   }
 
   void on_error(Status status) final {
@@ -541,6 +519,44 @@ class ReportPeerQuery final : public Td::ResultHandler {
     }
     td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "ReportPeerQuery");
     td_->messages_manager_->reload_dialog_action_bar(dialog_id_, "ReportPeerQuery");
+    promise_.set_error(std::move(status));
+  }
+};
+
+class ReportEphemeralMessageQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::ReportChatResult>> promise_;
+  DialogId dialog_id_;
+
+ public:
+  explicit ReportEphemeralMessageQuery(Promise<td_api::object_ptr<td_api::ReportChatResult>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(DialogId dialog_id, EphemeralMessageId ephemeral_message_id, const string &option_id, const string &text) {
+    dialog_id_ = dialog_id;
+
+    auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
+    CHECK(input_peer != nullptr);
+
+    send_query(G()->net_query_creator().create(
+        telegram_api::ephemeral_reportMessage(std::move(input_peer), ephemeral_message_id.get(), BufferSlice(option_id),
+                                              text),
+        {{dialog_id_}}));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::ephemeral_reportMessage>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for ReportEphemeralMessageQuery: " << to_string(ptr);
+    promise_.set_value(DialogManager::get_report_chat_result_object(std::move(ptr)));
+  }
+
+  void on_error(Status status) final {
+    td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "ReportEphemeralMessageQuery");
     promise_.set_error(std::move(status));
   }
 };
@@ -726,6 +742,43 @@ class ReportEncryptedSpamQuery final : public Td::ResultHandler {
     td_->messages_manager_->reload_dialog_action_bar(
         DialogId(td_->user_manager_->get_secret_chat_user_id(dialog_id_.get_secret_chat_id())),
         "ReportEncryptedSpamQuery");
+    promise_.set_error(std::move(status));
+  }
+};
+
+class ReportNotSpamQuery final : public Td::ResultHandler {
+  Promise<Unit> promise_;
+  DialogId dialog_id_;
+
+ public:
+  explicit ReportNotSpamQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
+  }
+
+  void send(DialogId dialog_id) {
+    dialog_id_ = dialog_id;
+
+    auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
+    if (input_peer == nullptr) {
+      return on_error(Status::Error(400, "Can't access the chat"));
+    }
+
+    send_query(
+        G()->net_query_creator().create(telegram_api::messages_reportNotSpam(std::move(input_peer)), {{dialog_id}}));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_reportNotSpam>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    LOG(INFO) << "Receive result for ReportNotSpamQuery: " << result_ptr.ok();
+    td_->messages_manager_->on_dialog_marked_as_not_spam(dialog_id_);
+    promise_.set_value(Unit());
+  }
+
+  void on_error(Status status) final {
+    td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "ReportNotSpamQuery");
     promise_.set_error(std::move(status));
   }
 };
@@ -1118,10 +1171,10 @@ class ToggleDialogUnreadMarkQuery final : public Td::ResultHandler {
       if (parent_input_peer == nullptr) {
         return on_error(Status::Error(400, "Can't access the chat"));
       }
-      input_peer = saved_messages_topic_id.get_input_dialog_peer(td_);
-      if (input_peer == nullptr) {
+      if (!saved_messages_topic_id.have_input_peer(td_)) {
         return on_error(Status::Error(400, "Can't access the topic"));
       }
+      input_peer = saved_messages_topic_id.get_input_dialog_peer(td_);
     } else {
       input_peer = td_->dialog_manager_->get_input_dialog_peer(dialog_id, AccessRights::Read);
       if (input_peer == nullptr) {
@@ -1155,7 +1208,12 @@ class ToggleDialogUnreadMarkQuery final : public Td::ResultHandler {
       LOG(ERROR) << "Receive error for ToggleDialogUnreadMarkQuery: " << status;
     }
     if (!G()->close_flag()) {
-      td_->messages_manager_->on_update_dialog_is_marked_as_unread(dialog_id_, !is_marked_as_unread_);
+      if (saved_messages_topic_id_.is_valid()) {
+        td_->saved_messages_manager_->on_update_topic_is_marked_as_unread(dialog_id_, saved_messages_topic_id_,
+                                                                          !is_marked_as_unread_);
+      } else {
+        td_->messages_manager_->on_update_dialog_is_marked_as_unread(dialog_id_, !is_marked_as_unread_);
+      }
     }
     promise_.set_error(std::move(status));
   }
@@ -1164,7 +1222,6 @@ class ToggleDialogUnreadMarkQuery final : public Td::ResultHandler {
 class ToggleDialogPinQuery final : public Td::ResultHandler {
   Promise<Unit> promise_;
   DialogId dialog_id_;
-  bool is_pinned_;
 
  public:
   explicit ToggleDialogPinQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
@@ -1172,7 +1229,6 @@ class ToggleDialogPinQuery final : public Td::ResultHandler {
 
   void send(DialogId dialog_id, bool is_pinned) {
     dialog_id_ = dialog_id;
-    is_pinned_ = is_pinned;
 
     auto input_peer = td_->dialog_manager_->get_input_dialog_peer(dialog_id, AccessRights::Read);
     if (input_peer == nullptr) {
@@ -1438,8 +1494,13 @@ tl_object_ptr<telegram_api::InputDialogPeer> DialogManager::get_input_dialog_pee
     case DialogType::User:
     case DialogType::Chat:
     case DialogType::Channel:
-    case DialogType::None:
-      return make_tl_object<telegram_api::inputDialogPeer>(get_input_peer(dialog_id, access_rights));
+    case DialogType::None: {
+      auto input_peer = get_input_peer(dialog_id, access_rights);
+      if (input_peer == nullptr) {
+        return nullptr;
+      }
+      return make_tl_object<telegram_api::inputDialogPeer>(std::move(input_peer));
+    }
     case DialogType::SecretChat:
       return nullptr;
     default:
@@ -1739,19 +1800,17 @@ td_api::object_ptr<td_api::ChatType> DialogManager::get_chat_type_object(DialogI
   }
 }
 
-NotificationSettingsScope DialogManager::get_dialog_notification_setting_scope(DialogId dialog_id) const {
+CommunityId DialogManager::get_dialog_linked_community_id(DialogId dialog_id) const {
   switch (dialog_id.get_type()) {
     case DialogType::User:
-    case DialogType::SecretChat:
-      return NotificationSettingsScope::Private;
-    case DialogType::Chat:
-      return NotificationSettingsScope::Group;
+      return td_->user_manager_->get_user_linked_community_id(dialog_id.get_user_id());
     case DialogType::Channel:
-      return is_broadcast_channel(dialog_id) ? NotificationSettingsScope::Channel : NotificationSettingsScope::Group;
+      return td_->chat_manager_->get_channel_linked_community_id(dialog_id.get_channel_id());
+    case DialogType::Chat:
+    case DialogType::SecretChat:
     case DialogType::None:
     default:
-      UNREACHABLE();
-      return NotificationSettingsScope::Private;
+      return CommunityId();
   }
 }
 
@@ -1834,8 +1893,9 @@ std::pair<int32, vector<DialogId>> DialogManager::search_dialogs(
   LOG(INFO) << "Search chats with query \"" << query << "\" and limit " << limit;
   CHECK(!td_->auth_manager_->is_bot());
 
-  if (limit < 0) {
-    promise.set_error(400, "Limit must be non-negative");
+  auto limit_status = check_limit(limit, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
   }
   if (query.empty()) {
@@ -1865,6 +1925,11 @@ std::pair<int32, vector<DialogId>> DialogManager::search_dialogs(
 std::pair<int32, vector<DialogId>> DialogManager::search_recently_found_dialogs(
     const string &query, const td_api::object_ptr<td_api::SearchChatTypeFilter> &chat_type_filter, int32 limit,
     Promise<Unit> &&promise) {
+  auto limit_status = check_limit(limit, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
+    return {};
+  }
   auto type_filter = get_dialog_type_filter(chat_type_filter);
   auto result = recently_found_dialogs_.get_dialogs(query.empty() && type_filter == DialogTypeFilter::None ? limit : 50,
                                                     std::move(promise));
@@ -1914,6 +1979,11 @@ void DialogManager::clear_recently_found_dialogs() {
 
 std::pair<int32, vector<DialogId>> DialogManager::get_recently_opened_dialogs(int32 limit, Promise<Unit> &&promise) {
   CHECK(!td_->auth_manager_->is_bot());
+  auto limit_status = check_limit(limit, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
+    return {};
+  }
   return recently_opened_dialogs_.get_dialogs(limit, std::move(promise));
 }
 
@@ -1958,11 +2028,6 @@ bool DialogManager::is_forum_channel(DialogId dialog_id) const {
          td_->chat_manager_->is_forum_channel(dialog_id.get_channel_id());
 }
 
-bool DialogManager::is_forum_tabs_channel(DialogId dialog_id) const {
-  return dialog_id.get_type() == DialogType::Channel &&
-         td_->chat_manager_->is_forum_tabs_channel(dialog_id.get_channel_id());
-}
-
 bool DialogManager::is_monoforum_channel(DialogId dialog_id) const {
   return dialog_id.get_type() == DialogType::Channel &&
          td_->chat_manager_->is_monoforum_channel(dialog_id.get_channel_id());
@@ -1998,17 +2063,17 @@ bool DialogManager::can_dialog_have_threads(DialogId dialog_id) const {
 
 bool DialogManager::on_get_dialog_error(DialogId dialog_id, const Status &status, const char *source) {
   auto message = status.message();
-  if (message == CSlice("BOT_METHOD_INVALID")) {
+  if (message == Slice("BOT_METHOD_INVALID")) {
     return true;
   }
   if (G()->is_expected_error(status)) {
     return true;
   }
-  if (message == CSlice("SEND_AS_PEER_INVALID")) {
+  if (message == Slice("SEND_AS_PEER_INVALID")) {
     reload_dialog_info_full(dialog_id, "SEND_AS_PEER_INVALID");
     return true;
   }
-  if (message == CSlice("QUOTE_TEXT_INVALID") || message == CSlice("REPLY_MESSAGE_ID_INVALID") ||
+  if (message == Slice("QUOTE_TEXT_INVALID") || message == Slice("REPLY_MESSAGE_ID_INVALID") ||
       begins_with(message, "ALLOW_PAYMENT_REQUIRED_")) {
     return true;
   }
@@ -2021,8 +2086,8 @@ bool DialogManager::on_get_dialog_error(DialogId dialog_id, const Status &status
       break;
     case DialogType::Channel: {
       auto channel_id = dialog_id.get_channel_id();
-      if (channel_id.is_regular_channel()) {
-        return td_->chat_manager_->on_get_channel_error(dialog_id.get_channel_id(), status, source);
+      if (!CommunityManager::is_community_channel_id(channel_id)) {
+        return td_->chat_manager_->on_get_channel_error(channel_id, status, source);
       }
       break;
     }
@@ -2556,7 +2621,7 @@ void DialogManager::on_upload_dialog_photo(FileUploadId file_upload_id,
     }
 
     if (is_animation) {
-      CHECK(file_view.get_type() == FileType::Animation);
+      CHECK(is_document_file_type(file_view.get_type()));
       // delete file reference and forcibly reupload the file
       auto file_reference = FileManager::extract_file_reference(main_remote_location->as_input_document());
       td_->file_manager_->delete_file_reference(file_upload_id.get_file_id(), file_reference);
@@ -2836,9 +2901,51 @@ bool DialogManager::can_report_dialog(DialogId dialog_id) const {
   }
 }
 
+td_api::object_ptr<td_api::ReportChatResult> DialogManager::get_report_chat_result_object(
+    telegram_api::object_ptr<telegram_api::ReportResult> &&result) {
+  switch (result->get_id()) {
+    case telegram_api::reportResultReported::ID:
+      return td_api::make_object<td_api::reportChatResultOk>();
+    case telegram_api::reportResultChooseOption::ID: {
+      auto options = telegram_api::move_object_as<telegram_api::reportResultChooseOption>(result);
+      if (options->options_.empty()) {
+        return td_api::make_object<td_api::reportChatResultOk>();
+      }
+      vector<td_api::object_ptr<td_api::reportOption>> report_options;
+      for (auto &option : options->options_) {
+        report_options.push_back(
+            td_api::make_object<td_api::reportOption>(option->option_.as_slice().str(), option->text_));
+      }
+      return td_api::make_object<td_api::reportChatResultOptionRequired>(options->title_, std::move(report_options));
+    }
+    case telegram_api::reportResultAddComment::ID: {
+      auto option = telegram_api::move_object_as<telegram_api::reportResultAddComment>(result);
+      return td_api::make_object<td_api::reportChatResultTextRequired>(option->option_.as_slice().str(),
+                                                                       option->optional_);
+    }
+    default:
+      UNREACHABLE();
+      return nullptr;
+  }
+}
+
 void DialogManager::report_dialog(DialogId dialog_id, const string &option_id, const vector<MessageId> &message_ids,
                                   const string &text, Promise<td_api::object_ptr<td_api::ReportChatResult>> &&promise) {
   TRY_STATUS_PROMISE(promise, check_dialog_access(dialog_id, true, AccessRights::Read, "report_dialog"));
+
+  for (auto message_id : message_ids) {
+    if (!message_id.is_valid()) {
+      continue;
+    }
+    auto ephemeral_message_id = td_->messages_manager_->get_ephemeral_message_id_of_message_id({dialog_id, message_id});
+    if (ephemeral_message_id.is_valid()) {
+      if (message_ids.size() != 1) {
+        return promise.set_error(400, "Ephemeral messages must be reported separately");
+      }
+      return td_->create_handler<ReportEphemeralMessageQuery>(std::move(promise))
+          ->send(dialog_id, ephemeral_message_id, option_id, text);
+    }
+  }
 
   MessagesManager::ReportDialogFromActionBar report_from_action_bar;
   if (option_id.empty() && message_ids.empty() && text.empty()) {
@@ -2886,6 +2993,15 @@ void DialogManager::report_dialog_photo(DialogId dialog_id, FileId file_id, Repo
 
   td_->create_handler<ReportProfilePhotoQuery>(std::move(promise))
       ->send(dialog_id, file_id, full_remote_location->as_input_photo(), std::move(reason));
+}
+
+void DialogManager::mark_dialog_as_not_spam(DialogId dialog_id, Promise<Unit> &&promise) {
+  TRY_STATUS_PROMISE(promise, check_dialog_access(dialog_id, true, AccessRights::Read, "mark_dialog_as_not_spam"));
+  if (!td_->messages_manager_->get_dialog_is_marked_as_spam(dialog_id)) {
+    return promise.set_value(Unit());
+  }
+
+  td_->create_handler<ReportNotSpamQuery>(std::move(promise))->send(dialog_id);
 }
 
 Status DialogManager::can_delete_all_dialog_messages_by_sender(DialogId dialog_id) const {
@@ -2971,8 +3087,11 @@ bool DialogManager::is_dialog_removed_from_dialog_list(DialogId dialog_id) const
       break;
     case DialogType::Chat:
       return !td_->chat_manager_->get_chat_is_active(dialog_id.get_chat_id());
-    case DialogType::Channel:
-      return !td_->chat_manager_->get_channel_status(dialog_id.get_channel_id()).is_member();
+    case DialogType::Channel: {
+      auto channel_id = dialog_id.get_channel_id();
+      return !td_->chat_manager_->get_channel_status(channel_id).is_member() ||
+             td_->chat_manager_->get_channel_is_in_news(channel_id);
+    }
     case DialogType::SecretChat:
       break;
     case DialogType::None:
@@ -3425,12 +3544,10 @@ vector<DialogId> DialogManager::search_dialogs_on_server(
   LOG(INFO) << "Search chats on server with query \"" << query << "\" and limit " << limit;
   auto type_filter = get_dialog_type_filter(chat_type_filter);
 
-  if (limit < 0) {
-    promise.set_error(400, "Limit must be non-negative");
+  auto limit_status = check_limit(limit, true, MAX_GET_DIALOGS, true);
+  if (limit_status.is_error()) {
+    promise.set_error(std::move(limit_status));
     return {};
-  }
-  if (limit > MAX_GET_DIALOGS) {
-    limit = MAX_GET_DIALOGS;
   }
 
   if (query.empty()) {
@@ -3600,9 +3717,7 @@ void DialogManager::get_blocked_dialogs(const td_api::object_ptr<td_api::BlockLi
     return promise.set_error(400, "Parameter offset must be non-negative");
   }
 
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
 
   auto block_list_id = BlockListId(block_list);
   if (!block_list_id.is_valid()) {
@@ -3910,7 +4025,8 @@ void DialogManager::on_binlog_events(vector<BinlogEvent> &&events) {
         Dependencies dependencies;
         saved_messages_topic_id.add_dependencies(dependencies);
         dependencies.add_dialog_and_dependencies(dialog_id);
-        if (!dependencies.resolve_force(td_, "ToggleDialogIsMarkedAsUnreadOnServer")) {
+        if (!dependencies.resolve_force(td_, "ToggleDialogIsMarkedAsUnreadOnServer") ||
+            !have_input_peer(dialog_id, true, AccessRights::Read)) {
           binlog_erase(G()->td_db()->get_binlog(), event.id_);
           break;
         }

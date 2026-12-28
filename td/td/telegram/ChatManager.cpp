@@ -227,7 +227,7 @@ class ToggleChannelUsernameQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     if (status.message() == "USERNAME_NOT_MODIFIED" || status.message() == "CHAT_NOT_MODIFIED") {
-      return;
+      return promise_.set_value(Unit());
     }
     td_->chat_manager_->on_get_channel_error(channel_id_, status, "ToggleChannelUsernameQuery");
     td_->chat_manager_->reload_channel(channel_id_, Promise<Unit>(), "ToggleChannelUsernameQuery");
@@ -264,7 +264,7 @@ class DeactivateAllChannelUsernamesQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     if (status.message() == "USERNAME_NOT_MODIFIED" || status.message() == "CHAT_NOT_MODIFIED") {
-      return;
+      return promise_.set_value(Unit());
     }
     td_->chat_manager_->on_get_channel_error(channel_id_, status, "DeactivateAllChannelUsernamesQuery");
     td_->chat_manager_->reload_channel(channel_id_, Promise<Unit>(), "DeactivateAllChannelUsernamesQuery");
@@ -308,7 +308,7 @@ class ReorderChannelUsernamesQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     if (status.message() == "USERNAME_NOT_MODIFIED" || status.message() == "CHAT_NOT_MODIFIED") {
-      return;
+      return promise_.set_value(Unit());
     }
     td_->chat_manager_->on_get_channel_error(channel_id_, status, "ReorderChannelUsernamesQuery");
     td_->chat_manager_->reload_channel(channel_id_, Promise<Unit>(), "ReorderChannelUsernamesQuery");
@@ -826,7 +826,6 @@ class RestrictSponsoredMessagesQuery final : public Td::ResultHandler {
 class ToggleAutotranslationQuery final : public Td::ResultHandler {
   Promise<Unit> promise_;
   ChannelId channel_id_;
-  bool has_automatic_translation_;
 
  public:
   explicit ToggleAutotranslationQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
@@ -834,7 +833,6 @@ class ToggleAutotranslationQuery final : public Td::ResultHandler {
 
   void send(ChannelId channel_id, bool has_automatic_translation) {
     channel_id_ = channel_id;
-    has_automatic_translation_ = has_automatic_translation;
 
     auto input_channel = td_->chat_manager_->get_input_channel(channel_id);
     CHECK(input_channel != nullptr);
@@ -979,13 +977,13 @@ class ToggleForumQuery final : public Td::ResultHandler {
   explicit ToggleForumQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
   }
 
-  void send(ChannelId channel_id, bool is_forum, bool is_forum_tabs) {
+  void send(ChannelId channel_id, bool is_forum, bool is_forum_tabs, bool is_forum_sidebar) {
     channel_id_ = channel_id;
 
     auto input_channel = td_->chat_manager_->get_input_channel(channel_id);
     CHECK(input_channel != nullptr);
     send_query(G()->net_query_creator().create(
-        telegram_api::channels_toggleForum(std::move(input_channel), is_forum, is_forum && is_forum_tabs),
+        telegram_api::channels_toggleForum(std::move(input_channel), is_forum, is_forum_tabs, is_forum_sidebar),
         {{channel_id}}));
   }
 
@@ -1439,9 +1437,9 @@ class GetCreatedPublicChannelsQuery final : public Td::ResultHandler {
 
   void send(PublicDialogType type, bool check_limit) {
     type_ = type;
-    send_query(G()->net_query_creator().create(
-        telegram_api::channels_getAdminedPublicChannels(0, type_ == PublicDialogType::IsLocationBased, check_limit,
-                                                        type_ == PublicDialogType::ForPersonalDialog, false)));
+    send_query(G()->net_query_creator().create(telegram_api::channels_getAdminedPublicChannels(
+        0, type_ == PublicDialogType::IsLocationBased, check_limit, type_ == PublicDialogType::ForPersonalDialog,
+        type_ == PublicDialogType::ForCommunityDialog)));
   }
 
   void on_result(BufferSlice packet) final {
@@ -1599,6 +1597,7 @@ class GetFullChatQuery final : public Td::ResultHandler {
   }
 
   void send(ChatId chat_id) {
+    chat_id_ = chat_id;
     send_query(G()->net_query_creator().create(telegram_api::messages_getFullChat(chat_id.get())));
   }
 
@@ -2038,7 +2037,7 @@ void ChatManager::Channel::store(StorerT &storer) const {
   bool has_flags2 = true;
   bool has_max_active_story_id = max_active_story_id.is_valid();
   bool has_max_read_story_id = max_read_story_id.is_valid();
-  bool has_max_active_story_id_next_reload_time = max_active_story_id_next_reload_time > Time::now();
+  bool has_max_active_story_id_next_reload_time = max_active_story_id_next_reload_time != 0;
   bool has_accent_color_id = accent_color_id.is_valid();
   bool has_background_custom_emoji_id = background_custom_emoji_id.is_valid();
   bool has_profile_accent_color_id = profile_accent_color_id.is_valid();
@@ -2105,6 +2104,8 @@ void ChatManager::Channel::store(StorerT &storer) const {
     STORE_FLAG(is_admined_monoforum);
     STORE_FLAG(has_live_story);
     STORE_FLAG(has_linked_community_id);
+    STORE_FLAG(is_forum_sidebar);
+    STORE_FLAG(is_in_news);
     END_STORE_FLAGS();
   }
 
@@ -2260,6 +2261,8 @@ void ChatManager::Channel::parse(ParserT &parser) {
     PARSE_FLAG(is_admined_monoforum);
     PARSE_FLAG(has_live_story);
     PARSE_FLAG(has_linked_community_id);
+    PARSE_FLAG(is_forum_sidebar);
+    PARSE_FLAG(is_in_news);
     END_PARSE_FLAGS();
   }
 
@@ -2316,7 +2319,9 @@ void ChatManager::Channel::parse(ParserT &parser) {
     parse(cache_version, parser);
   }
   if (has_usernames) {
-    CHECK(!legacy_has_username);
+    if (legacy_has_username) {
+      return parser.set_error("Invalid username flags");
+    }
     parse(usernames, parser);
   }
   if (has_max_active_story_id) {
@@ -3112,6 +3117,14 @@ bool ChatManager::get_channel_autotranslation(ChannelId channel_id) const {
   return c->autotranslation;
 }
 
+CommunityId ChatManager::get_channel_linked_community_id(ChannelId channel_id) const {
+  auto c = get_channel(channel_id);
+  if (c == nullptr) {
+    return CommunityId();
+  }
+  return c->linked_community_id;
+}
+
 bool ChatManager::can_poll_channel_active_stories(ChannelId channel_id) const {
   const Channel *c = get_channel(channel_id);
   return need_poll_channel_active_stories(c, channel_id) && Time::now() >= c->max_active_story_id_next_reload_time;
@@ -3160,7 +3173,7 @@ Slice ChatManager::get_channel_first_username(ChannelId channel_id) const {
 Slice ChatManager::get_channel_editable_username(ChannelId channel_id) const {
   auto c = get_channel(channel_id);
   if (c == nullptr) {
-    return string();
+    return Slice();
   }
   return c->usernames.get_editable_username();
 }
@@ -3370,7 +3383,7 @@ void ChatManager::set_channel_emoji_sticker_set(ChannelId channel_id, StickerSet
     return promise.set_error(400, "Supergroup not found");
   }
   if (!c->is_megagroup) {
-    return promise.set_error(400, "Cuctom emoji sticker set can be set only for supergroups");
+    return promise.set_error(400, "Custom emoji sticker set can be set only for supergroups");
   }
   if (!get_channel_permissions(channel_id, c).can_change_info_and_settings_as_administrator()) {
     return promise.set_error(400, "Not enough rights to change custom emoji sticker set in the supergroup");
@@ -3653,12 +3666,21 @@ void ChatManager::toggle_channel_has_aggressive_anti_spam_enabled(ChannelId chan
 }
 
 void ChatManager::toggle_channel_is_forum(ChannelId channel_id, bool is_forum, bool is_forum_tabs,
-                                          Promise<Unit> &&promise) {
+                                          bool is_forum_sidebar, Promise<Unit> &&promise) {
   auto c = get_channel(channel_id);
   if (c == nullptr) {
     return promise.set_error(400, "Supergroup not found");
   }
-  if (c->is_forum == is_forum && c->is_forum_tabs == is_forum_tabs) {
+  if (!is_forum) {
+    is_forum_tabs = false;
+    is_forum_sidebar = false;
+  } else if (is_forum_sidebar) {
+    if (is_forum_tabs) {
+      return promise.set_error(400, "Forum tabs and sidebar can't be enabled simultaneously");
+    }
+    is_forum_tabs = true;  // the server always sets forum_tabs together with forum_sidebar
+  }
+  if (c->is_forum == is_forum && c->is_forum_tabs == is_forum_tabs && c->is_forum_sidebar == is_forum_sidebar) {
     return promise.set_value(Unit());
   }
   if (!get_channel_status(c).is_creator()) {
@@ -3668,7 +3690,8 @@ void ChatManager::toggle_channel_is_forum(ChannelId channel_id, bool is_forum, b
     return promise.set_error(400, "Forums can be enabled in supergroups only");
   }
 
-  td_->create_handler<ToggleForumQuery>(std::move(promise))->send(channel_id, is_forum, is_forum_tabs);
+  td_->create_handler<ToggleForumQuery>(std::move(promise))
+      ->send(channel_id, is_forum, is_forum_tabs, is_forum_sidebar);
 }
 
 void ChatManager::convert_channel_to_gigagroup(ChannelId channel_id, Promise<Unit> &&promise) {
@@ -3791,7 +3814,8 @@ void ChatManager::set_channel_monoforum_group(DialogId dialog_id, bool is_enable
   }
   if (!is_enabled) {
     paid_message_star_count = 0;
-  } else if (paid_message_star_count < 0 || paid_message_star_count > 1000000) {
+  } else if (paid_message_star_count < 0 ||
+             paid_message_star_count > td_->option_manager_->get_option_integer("paid_message_star_count_max")) {
     return promise.set_error(400, "Invalid number of Telegram Stars specified");
   }
 
@@ -3931,8 +3955,8 @@ bool ChatManager::can_get_channel_story_statistics(ChannelId channel_id) const {
 
 bool ChatManager::can_convert_channel_to_gigagroup(ChannelId channel_id) const {
   const Channel *c = get_channel(channel_id);
-  return c == nullptr || get_channel_type(c) != ChannelType::Megagroup || !get_channel_status(c).is_creator() ||
-         c->is_gigagroup || c->default_permissions != RestrictedRights::restrict_all();
+  return c != nullptr && get_channel_type(c) == ChannelType::Megagroup && get_channel_status(c).is_creator() &&
+         !c->is_gigagroup;
 }
 
 void ChatManager::report_channel_spam(ChannelId channel_id, const vector<MessageId> &message_ids,
@@ -4017,7 +4041,8 @@ void ChatManager::set_channel_send_paid_message_star_count(DialogId dialog_id, i
   if (!get_channel_status(c).can_restrict_members()) {
     return promise.set_error(400, "Not enough rights in the supergroup");
   }
-  if (send_paid_message_star_count < 0 || send_paid_message_star_count > 1000000) {
+  if (send_paid_message_star_count < 0 ||
+      send_paid_message_star_count > td_->option_manager_->get_option_integer("paid_message_star_count_max")) {
     return promise.set_error(400, "Invalid number of Telegram Stars specified");
   }
 
@@ -4113,6 +4138,8 @@ bool ChatManager::is_suitable_created_public_channel(PublicDialogType type, cons
       return c->has_location;
     case PublicDialogType::ForPersonalDialog:
       return !c->is_megagroup && c->usernames.has_first_username();
+    case PublicDialogType::ForCommunityDialog:
+      return !c->linked_community_id.is_valid();
     default:
       UNREACHABLE();
       return false;
@@ -4200,8 +4227,8 @@ void ChatManager::finish_get_created_public_dialogs(PublicDialogType type, Resul
 }
 
 void ChatManager::update_created_public_channels(Channel *c, ChannelId channel_id) {
-  for (auto type :
-       {PublicDialogType::HasUsername, PublicDialogType::IsLocationBased, PublicDialogType::ForPersonalDialog}) {
+  for (auto type : {PublicDialogType::HasUsername, PublicDialogType::IsLocationBased,
+                    PublicDialogType::ForPersonalDialog, PublicDialogType::ForCommunityDialog}) {
     auto index = static_cast<int32>(type);
     if (!created_public_channels_inited_[index]) {
       continue;
@@ -4527,7 +4554,7 @@ string ChatManager::get_chat_database_key(ChatId chat_id) {
 }
 
 string ChatManager::get_chat_database_value(const Chat *c) {
-  return log_event_store(*c).as_slice().str();
+  return log_event_store(*c, true).as_slice().str();
 }
 
 void ChatManager::save_chat_to_database(Chat *c, ChatId chat_id) {
@@ -4773,7 +4800,7 @@ string ChatManager::get_channel_database_key(ChannelId channel_id) {
 }
 
 string ChatManager::get_channel_database_value(const Channel *c) {
-  return log_event_store(*c).as_slice().str();
+  return log_event_store(*c, true).as_slice().str();
 }
 
 void ChatManager::save_channel_to_database(Channel *c, ChannelId channel_id) {
@@ -4915,6 +4942,11 @@ void ChatManager::on_load_channel_from_database(ChannelId channel_id, string val
           on_channel_usernames_changed(c, channel_id, temp_c.usernames, c->usernames);
           CHECK(!c->is_being_saved);
         }
+
+        if (temp_c.linked_community_id != c->linked_community_id) {
+          send_closure_later(G()->messages_manager(), &MessagesManager::on_update_dialog_linked_community_id,
+                             DialogId(channel_id), temp_c.linked_community_id, c->linked_community_id);
+        }
       } else {
         is_new = true;
       }
@@ -4997,7 +5029,7 @@ string ChatManager::get_chat_full_database_key(ChatId chat_id) {
 }
 
 string ChatManager::get_chat_full_database_value(const ChatFull *chat_full) {
-  return log_event_store(*chat_full).as_slice().str();
+  return log_event_store(*chat_full, true).as_slice().str();
 }
 
 void ChatManager::on_load_chat_full_from_database(ChatId chat_id, string value) {
@@ -5105,7 +5137,7 @@ string ChatManager::get_channel_full_database_key(ChannelId channel_id) {
 }
 
 string ChatManager::get_channel_full_database_value(const ChannelFull *channel_full) {
-  return log_event_store(*channel_full).as_slice().str();
+  return log_event_store(*channel_full, true).as_slice().str();
 }
 
 void ChatManager::on_load_channel_full_from_database(ChannelId channel_id, string value, const char *source,
@@ -5264,6 +5296,7 @@ void ChatManager::update_chat(Chat *c, ChatId chat_id, bool from_binlog, bool fr
     c->is_being_updated = false;
   };
 
+  auto is_bot = td_->auth_manager_->is_bot();
   bool need_update_chat_full = false;
   if (c->is_photo_changed) {
     td_->messages_manager_->on_dialog_photo_updated(DialogId(chat_id));
@@ -5290,7 +5323,9 @@ void ChatManager::update_chat(Chat *c, ChatId chat_id, bool from_binlog, bool fr
     c->is_default_permissions_changed = false;
   }
   if (c->is_is_active_changed) {
-    update_dialogs_for_discussion(DialogId(chat_id), is_suitable_discussion_chat(c));
+    if (!is_bot) {
+      update_dialogs_for_discussion(DialogId(chat_id), is_suitable_discussion_chat(c));
+    }
     c->is_is_active_changed = false;
     td_->messages_manager_->on_dialog_access_updated(DialogId(chat_id));
   }
@@ -5299,16 +5334,16 @@ void ChatManager::update_chat(Chat *c, ChatId chat_id, bool from_binlog, bool fr
       td_->messages_manager_->drop_dialog_pending_join_requests(DialogId(chat_id));
     }
     if (!from_database) {
-      // if the chat is empty, this can add it to a chat list or remove it from a chat list
-      send_closure_later(G()->messages_manager(), &MessagesManager::try_update_dialog_pos, DialogId(chat_id));
+      if (!is_bot) {
+        // if the chat is empty, this can add it to a chat list or remove it from a chat list
+        send_closure_later(G()->messages_manager(), &MessagesManager::try_update_dialog_pos, DialogId(chat_id));
+      }
 
       if (c->is_update_basic_group_sent) {
         // reload the chat to repair its status if it is changed back after receiving of outdated data
-        create_actor<SleepActor>(
-            "ReloadChatSleepActor", 1.0, PromiseCreator::lambda([actor_id = actor_id(this), chat_id](Unit) {
-              send_closure(actor_id, &ChatManager::reload_chat, chat_id, Promise<Unit>(), "ReloadChatSleepActor");
-            }))
-            .release();
+        create_actor<SleepActor>("ReloadChatSleepActor", 1.0, [actor_id = actor_id(this), chat_id] {
+          send_closure(actor_id, &ChatManager::reload_chat, chat_id, Promise<Unit>(), "ReloadChatSleepActor");
+        }).release();
       }
     }
     td_->messages_manager_->on_dialog_access_updated(DialogId(chat_id));
@@ -5364,6 +5399,7 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
     c->is_being_updated = false;
   };
 
+  auto is_bot = td_->auth_manager_->is_bot();
   bool need_update_channel_full = false;
   if (c->is_photo_changed) {
     td_->messages_manager_->on_dialog_photo_updated(DialogId(channel_id));
@@ -5425,22 +5461,21 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
       channel_unban_timeout_.cancel_timeout(channel_id.get());
     }
 
-    update_dialogs_for_discussion(DialogId(channel_id), is_suitable_discussion_channel(c));
+    if (!is_bot) {
+      update_dialogs_for_discussion(DialogId(channel_id), is_suitable_discussion_channel(c));
 
-    if (!c->status.is_member()) {
-      remove_inactive_channel(channel_id);
+      if (!c->status.is_member()) {
+        remove_inactive_channel(channel_id);
+      }
     }
     if (!c->status.can_manage_invite_links()) {
       td_->messages_manager_->drop_dialog_pending_join_requests(DialogId(channel_id));
     }
     if (!from_database && c->is_update_supergroup_sent) {
       // reload the channel to repair its status if it is changed back after receiving of outdated data
-      create_actor<SleepActor>("ReloadChannelSleepActor", 1.0,
-                               PromiseCreator::lambda([actor_id = actor_id(this), channel_id](Unit) {
-                                 send_closure(actor_id, &ChatManager::reload_channel, channel_id, Promise<Unit>(),
-                                              "ReloadChannelSleepActor");
-                               }))
-          .release();
+      create_actor<SleepActor>("ReloadChannelSleepActor", 1.0, [actor_id = actor_id(this), channel_id] {
+        send_closure(actor_id, &ChatManager::reload_channel, channel_id, Promise<Unit>(), "ReloadChannelSleepActor");
+      }).release();
     }
     td_->messages_manager_->on_dialog_access_updated(DialogId(channel_id));
     c->is_status_changed = false;
@@ -5454,7 +5489,7 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
   }
   if (c->is_default_permissions_changed) {
     td_->messages_manager_->on_dialog_default_permissions_updated(DialogId(channel_id));
-    if (c->default_permissions != RestrictedRights::restrict_all()) {
+    if (!is_bot && c->default_permissions != RestrictedRights::restrict_all()) {
       td_->suggested_action_manager_->remove_dialog_suggested_action(
           SuggestedAction{SuggestedAction::Type::ConvertToGigagroup, DialogId(channel_id)});
     }
@@ -5471,12 +5506,20 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
     update_created_public_channels(c, channel_id);
     c->is_creator_changed = false;
   }
+  if (c->is_linked_community_id_changed) {
+    if (c->status.is_creator()) {
+      update_created_public_channels(c, channel_id);
+    }
+    c->is_linked_community_id_changed = false;
+  }
   if (c->is_noforwards_changed) {
     td_->messages_manager_->on_dialog_has_protected_content_updated(DialogId(channel_id));
     c->is_noforwards_changed = false;
   }
   if (c->is_is_forum_changed) {
-    update_dialogs_for_discussion(DialogId(channel_id), is_suitable_discussion_channel(c));
+    if (!is_bot) {
+      update_dialogs_for_discussion(DialogId(channel_id), is_suitable_discussion_channel(c));
+    }
     td_->messages_manager_->on_update_dialog_is_forum(DialogId(channel_id), c->is_forum, c->is_forum_tabs);
     c->is_is_forum_changed = false;
   }
@@ -5484,6 +5527,11 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
     send_closure_later(td_->story_manager_actor_, &StoryManager::on_dialog_active_stories_order_updated,
                        DialogId(channel_id), "update_channel stories_hidden", false);
     c->is_stories_hidden_changed = false;
+  }
+  if (c->is_is_in_news_changed) {
+    send_closure_later(G()->messages_manager(), &MessagesManager::force_create_dialog, DialogId(channel_id),
+                       "update_channel is_in_news", true, true);
+    c->is_is_in_news_changed = false;
   }
   auto unix_time = G()->unix_time();
   auto effective_emoji_status = EmojiStatus::get_effective_emoji_status(c->emoji_status, true, unix_time);
@@ -5507,7 +5555,7 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
   }
   c->is_emoji_status_changed = false;
 
-  if (!td_->auth_manager_->is_bot()) {
+  if (!is_bot) {
     if (c->restriction_reasons.empty()) {
       restricted_channel_ids_.erase(channel_id);
     } else {
@@ -5519,7 +5567,7 @@ void ChatManager::update_channel(Channel *c, ChannelId channel_id, bool from_bin
     td_->dialog_manager_->on_dialog_usernames_received(DialogId(channel_id), c->usernames, true);
   }
 
-  if (!is_channel_public(c) && !c->has_linked_channel) {
+  if (!is_bot && !is_channel_public(c) && !c->has_linked_channel) {
     send_closure_later(G()->messages_manager(), &MessagesManager::on_update_dialog_default_send_message_as_dialog_id,
                        DialogId(channel_id), DialogId(), false);
   }
@@ -5744,8 +5792,8 @@ void ChatManager::on_get_chat(tl_object_ptr<telegram_api::Chat> &&chat, const ch
 
 void ChatManager::on_get_chats(vector<tl_object_ptr<telegram_api::Chat>> &&chats, const char *source) {
   for (auto &chat : chats) {
-    auto constuctor_id = chat->get_id();
-    if (constuctor_id == telegram_api::community::ID || constuctor_id == telegram_api::communityForbidden::ID) {
+    auto constructor_id = chat->get_id();
+    if (constructor_id == telegram_api::community::ID || constructor_id == telegram_api::communityForbidden::ID) {
       // apply info about communities before the corresponding channels
       on_get_chat(std::move(chat), source);
       chat = nullptr;
@@ -5753,8 +5801,8 @@ void ChatManager::on_get_chats(vector<tl_object_ptr<telegram_api::Chat>> &&chats
   }
   for (auto &chat : chats) {
     if (chat != nullptr) {
-      auto constuctor_id = chat->get_id();
-      if (constuctor_id == telegram_api::channel::ID || constuctor_id == telegram_api::channelForbidden::ID) {
+      auto constructor_id = chat->get_id();
+      if (constructor_id == telegram_api::channel::ID || constructor_id == telegram_api::channelForbidden::ID) {
         // apply info about megagroups before the corresponding chats
         on_get_chat(std::move(chat), source);
         chat = nullptr;
@@ -6404,7 +6452,7 @@ tl_object_ptr<td_api::chatMember> ChatManager::get_chat_member_object(const Dial
 
 bool ChatManager::on_get_channel_error(ChannelId channel_id, const Status &status, const char *source) {
   LOG(INFO) << "Receive " << status << " in " << channel_id << " from " << source;
-  if (status.message() == CSlice("BOT_METHOD_INVALID")) {
+  if (status.message() == Slice("BOT_METHOD_INVALID")) {
     return true;
   }
   if (status.message() == "CHANNEL_MONOFORUM_UNSUPPORTED") {
@@ -6586,7 +6634,7 @@ void ChatManager::speculative_add_channel_user(ChannelId channel_id, UserId user
                                                const DialogParticipantStatus &old_status) {
   auto c = get_channel_force(channel_id, "speculative_add_channel_user");
   // channel full must be loaded before c->participant_count is updated, because on_load_channel_full_from_database
-  // must copy the initial c->participant_count before it is speculatibely updated
+  // must copy the initial c->participant_count before it is speculatively updated
   auto channel_full = get_channel_full_force(channel_id, true, "speculative_add_channel_user");
   int32 min_count = 0;
   LOG(INFO) << "Speculatively change status of " << user_id << " in " << channel_id << " from " << old_status << " to "
@@ -7375,56 +7423,15 @@ void ChatManager::on_update_chat_noforwards(Chat *c, ChatId chat_id, bool noforw
   }
 }
 
-void ChatManager::on_update_chat_pinned_message(ChatId chat_id, MessageId pinned_message_id, int32 version) {
-  if (!chat_id.is_valid()) {
-    LOG(ERROR) << "Receive invalid " << chat_id;
-    return;
-  }
-  auto c = get_chat_force(chat_id, "on_update_chat_pinned_message");
-  if (c == nullptr) {
-    LOG(INFO) << "Ignoring update about unknown " << chat_id;
-    return;
-  }
-
-  LOG(INFO) << "Receive updateChatPinnedMessage in " << chat_id << " with " << pinned_message_id << " and version "
-            << version << ". Current version is " << c->version << "/" << c->pinned_message_version;
-
-  if (c->status.is_left()) {
-    // possible if updates come out of order
-    repair_chat_participants(chat_id);  // just in case
-    return;
-  }
-  if (version <= -1) {
-    LOG(ERROR) << "Receive wrong version " << version << " for " << chat_id;
-    return;
-  }
-  CHECK(c->version >= 0);
-
-  if (version >= c->pinned_message_version) {
-    if (version != c->version + 1 && version != c->version) {
-      LOG(INFO) << "Pinned message of " << chat_id << " with version " << c->version
-                << " has changed, but new version is " << version;
-      repair_chat_participants(chat_id);
-    } else if (version == c->version + 1) {
-      c->version = version;
-      c->need_save_to_database = true;
-    }
-    td_->messages_manager_->on_update_dialog_last_pinned_message_id(DialogId(chat_id), pinned_message_id);
-    if (version > c->pinned_message_version) {
-      LOG(INFO) << "Change pinned message version of " << chat_id << " from " << c->pinned_message_version << " to "
-                << version;
-      c->pinned_message_version = version;
-      c->need_save_to_database = true;
-    }
-    update_chat(c, chat_id);
-  }
-}
-
 void ChatManager::on_update_chat_participant_count(Chat *c, ChatId chat_id, int32 participant_count, int32 version,
                                                    const string &debug_str) {
   if (version <= -1) {
     LOG(ERROR) << "Receive wrong version " << version << " in " << chat_id << debug_str;
-    return;
+    if (c->version >= 0) {
+      return;
+    }
+    // the chat isn't left, so its version must be non-negative
+    version = 0;
   }
 
   if (version < c->version) {
@@ -7749,8 +7756,9 @@ void ChatManager::on_channel_status_changed(Channel *c, ChannelId channel_id, co
                                             const DialogParticipantStatus &new_status) {
   CHECK(c->is_update_supergroup_sent);
   bool have_channel_full = get_channel_full_const(channel_id) != nullptr;
+  bool is_bot = td_->auth_manager_->is_bot();
 
-  if (old_status.can_post_stories() != new_status.can_post_stories()) {
+  if (!is_bot && old_status.can_post_stories() != new_status.can_post_stories()) {
     td_->story_manager_->update_dialogs_to_send_stories(channel_id, new_status.can_post_stories());
   }
 
@@ -7782,7 +7790,9 @@ void ChatManager::on_channel_status_changed(Channel *c, ChannelId channel_id, co
   }
 
   if (old_status.is_member() != new_status.is_member() || new_status.is_banned()) {
-    td_->dialog_invite_link_manager_->remove_dialog_access_by_invite_link(DialogId(channel_id));
+    if (!is_bot) {
+      td_->dialog_invite_link_manager_->remove_dialog_access_by_invite_link(DialogId(channel_id));
+    }
 
     if ((new_status.is_member() || new_status.is_creator()) && have_channel_full) {
       reload_channel_full(channel_id,
@@ -7794,7 +7804,6 @@ void ChatManager::on_channel_status_changed(Channel *c, ChannelId channel_id, co
     send_closure_later(G()->messages_manager(), &MessagesManager::on_update_dialog_group_call_rights,
                        DialogId(channel_id));
   }
-  bool is_bot = td_->auth_manager_->is_bot();
   if (is_bot && old_status.is_administrator() && !new_status.is_administrator()) {
     td_->dialog_participant_manager_->drop_channel_participant_cache(channel_id);
   }
@@ -7848,12 +7857,24 @@ void ChatManager::on_update_channel_noforwards(Channel *c, ChannelId channel_id,
   }
 }
 
-void ChatManager::on_update_channel_is_forum(Channel *c, ChannelId channel_id, bool is_forum, bool is_forum_tabs) {
-  if (c->is_forum != is_forum || c->is_forum_tabs != is_forum_tabs) {
-    LOG(INFO) << "Update " << channel_id << " is_forum to " << is_forum << '/' << is_forum_tabs;
+void ChatManager::on_update_channel_is_forum(Channel *c, ChannelId channel_id, bool is_forum, bool is_forum_tabs,
+                                             bool is_forum_sidebar) {
+  if (c->is_forum != is_forum || c->is_forum_tabs != is_forum_tabs || c->is_forum_sidebar != is_forum_sidebar) {
+    LOG(INFO) << "Update " << channel_id << " is_forum to " << is_forum << '/' << is_forum_tabs << '/'
+              << is_forum_sidebar;
     c->is_forum = is_forum;
     c->is_forum_tabs = is_forum_tabs;
+    c->is_forum_sidebar = is_forum_sidebar;
     c->is_is_forum_changed = true;
+    c->is_changed = true;
+  }
+}
+
+void ChatManager::on_update_channel_is_in_news(Channel *c, ChannelId channel_id, bool is_in_news) {
+  if (c->is_in_news != is_in_news) {
+    LOG(INFO) << "Update " << channel_id << " is_in_news to " << is_in_news;
+    c->is_in_news = is_in_news;
+    c->is_is_in_news_changed = true;
     c->is_changed = true;
   }
 }
@@ -8166,15 +8187,30 @@ void ChatManager::on_update_channel_linked_channel_id(ChannelId channel_id, Chan
 
 void ChatManager::on_update_channel_linked_community_id(ChannelId channel_id, CommunityId linked_community_id) {
   auto c = get_channel(channel_id);
-  if (c != nullptr && c->linked_community_id != linked_community_id) {
-    c->linked_community_id = linked_community_id;
-    c->need_save_to_database = true;
+  if (c != nullptr) {
+    on_update_channel_linked_community_id(c, channel_id, linked_community_id);
     update_channel(c, channel_id);
   }
   auto channel_full = get_channel_full_force(channel_id, true, "on_update_channel_linked_community_id");
   if (channel_full != nullptr) {
     on_update_channel_full_linked_community_id(channel_full, channel_id, linked_community_id);
     update_channel_full(channel_full, channel_id, "on_update_channel_linked_community_id");
+  }
+}
+
+void ChatManager::on_update_channel_linked_community_id(Channel *c, ChannelId channel_id,
+                                                        CommunityId linked_community_id) {
+  if (c->linked_community_id != linked_community_id) {
+    auto old_linked_community_id = c->linked_community_id;
+    c->linked_community_id = linked_community_id;
+    c->is_linked_community_id_changed = true;
+    c->need_save_to_database = true;
+    if (c->is_update_supergroup_sent &&
+        (!G()->use_chat_info_database() || loaded_from_database_channels_.count(channel_id) != 0)) {
+      // otherwise, the change is applied in on_load_channel_from_database
+      send_closure_later(G()->messages_manager(), &MessagesManager::on_update_dialog_linked_community_id,
+                         DialogId(channel_id), old_linked_community_id, linked_community_id);
+    }
   }
 }
 
@@ -8527,11 +8563,11 @@ void ChatManager::send_get_chat_full_query(ChatId chat_id, Promise<Unit> &&promi
   if (!chat_id.is_valid()) {
     return promise.set_error(500, "Invalid chat_id");
   }
-  auto send_query = PromiseCreator::lambda([td = td_, chat_id](Result<Promise<Unit>> &&promise) {
-    if (promise.is_ok() && !G()->close_flag()) {
-      td->create_handler<GetFullChatQuery>(promise.move_as_ok())->send(chat_id);
+  auto send_query = [td = td_, chat_id](Promise<Unit> &&promise) {
+    if (!G()->close_flag()) {
+      td->create_handler<GetFullChatQuery>(std::move(promise))->send(chat_id);
     }
-  });
+  };
 
   get_chat_full_queries_.add_query(DialogId(chat_id).get(), std::move(send_query), std::move(promise));
 }
@@ -8813,6 +8849,14 @@ bool ChatManager::get_channel_join_request(ChannelId channel_id) const {
   return get_channel_join_request(c);
 }
 
+bool ChatManager::get_channel_is_in_news(ChannelId channel_id) const {
+  auto c = get_channel(channel_id);
+  if (c == nullptr) {
+    return false;
+  }
+  return c->is_in_news;
+}
+
 bool ChatManager::get_channel_join_request(const Channel *c) {
   return c->join_request && c->is_megagroup && !c->is_monoforum && !c->is_gigagroup;
 }
@@ -9045,12 +9089,11 @@ void ChatManager::send_get_channel_full_query(ChannelFull *channel_full, Channel
   }
 
   LOG(INFO) << "Get full " << channel_id << " from " << source;
-  auto send_query = PromiseCreator::lambda(
-      [td = td_, channel_id, input_channel = std::move(input_channel)](Result<Promise<Unit>> &&promise) mutable {
-        if (promise.is_ok() && !G()->close_flag()) {
-          td->create_handler<GetFullChannelQuery>(promise.move_as_ok())->send(channel_id, std::move(input_channel));
-        }
-      });
+  auto send_query = [td = td_, channel_id, input_channel = std::move(input_channel)](Promise<Unit> &&promise) mutable {
+    if (!G()->close_flag()) {
+      td->create_handler<GetFullChannelQuery>(std::move(promise))->send(channel_id, std::move(input_channel));
+    }
+  };
   get_chat_full_queries_.add_query(DialogId(channel_id).get(), std::move(send_query), std::move(promise));
 }
 
@@ -9324,6 +9367,7 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
   bool is_gigagroup = channel.gigagroup_;
   bool is_forum = channel.forum_;
   bool is_forum_tabs = channel.forum_tabs_;
+  bool is_forum_sidebar = channel.forum_sidebar_;
   bool is_monoforum = channel.monoforum_;
   bool have_participant_count = (channel.flags_ & telegram_api::channel::PARTICIPANTS_COUNT_MASK) != 0;
   int32 participant_count = channel.participants_count_;
@@ -9334,6 +9378,7 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
   auto paid_message_star_count = channel.send_paid_messages_stars_;
   bool autotranslation = channel.autotranslation_;
   bool broadcast_messages_allowed = channel.broadcast_messages_allowed_;
+  bool is_in_news = channel.in_news_;
   auto monoforum_channel_id = ChannelId(channel.linked_monoforum_id_);
   if ((monoforum_channel_id != ChannelId() && !monoforum_channel_id.is_valid()) || monoforum_channel_id == channel_id) {
     LOG(ERROR) << "Receive channel direct messages " << monoforum_channel_id << " for " << channel_id;
@@ -9355,18 +9400,25 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
       << "Receive wrong channel flag is_broadcast == is_megagroup == " << is_megagroup << " from " << source << ": "
       << oneline(to_string(channel));
 
+  if (is_forum_sidebar && !is_forum_tabs) {
+    LOG(ERROR) << "Receive forum sidebar without forum tabs in " << channel_id << " from " << source;
+    is_forum_tabs = true;
+  }
   if (is_forum_tabs && !is_forum) {
     LOG(ERROR) << "Receive forum tabs in non-forum " << channel_id << " from " << source;
     is_forum_tabs = false;
+    is_forum_sidebar = false;
   }
 
   if (is_megagroup) {
     LOG_IF(ERROR, sign_messages) << "Need to sign messages in the " << channel_id << " from " << source;
     LOG_IF(ERROR, broadcast_messages_allowed)
         << "Receive supergroup with channel direct messages group as " << channel_id << " from " << source;
+    LOG_IF(ERROR, is_in_news) << "Receive supergroup in news as " << channel_id << " from " << source;
     sign_messages = true;
     show_message_sender = true;
     broadcast_messages_allowed = false;
+    is_in_news = false;
   } else {
     LOG_IF(ERROR, is_slow_mode_enabled && channel_id.get() >= 8000000000)
         << "Slow mode enabled in the " << channel_id << " from " << source;
@@ -9377,6 +9429,7 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
     is_gigagroup = false;
     is_forum = false;
     is_forum_tabs = false;
+    is_forum_sidebar = false;
     is_monoforum = false;
     paid_message_star_count = 0;
   }
@@ -9400,7 +9453,7 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
       }
       on_update_channel_has_location(c, channel_id, channel.has_geo_);
       on_update_channel_noforwards(c, channel_id, channel.noforwards_);
-      on_update_channel_is_forum(c, channel_id, is_forum, is_forum_tabs);
+      on_update_channel_is_forum(c, channel_id, is_forum, is_forum_tabs, is_forum_sidebar);
       on_update_channel_emoji_status(c, channel_id, EmojiStatus::get_emoji_status(std::move(channel.emoji_status_)));
 
       if (c->has_linked_channel != has_linked_channel || c->is_slow_mode_enabled != is_slow_mode_enabled ||
@@ -9432,14 +9485,14 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
         on_update_channel_bot_verification_icon(c, channel_id, CustomEmojiId(channel.bot_verification_icon_));
       }
       if (c->join_to_send != join_to_send || c->join_request != join_request ||
-          c->monoforum_channel_id != monoforum_channel_id || c->linked_community_id != linked_community_id) {
+          c->monoforum_channel_id != monoforum_channel_id) {
         c->join_to_send = join_to_send;
         c->join_request = join_request;
         c->monoforum_channel_id = monoforum_channel_id;
-        c->linked_community_id = linked_community_id;
 
         c->need_save_to_database = true;
       }
+      on_update_channel_linked_community_id(c, channel_id, linked_community_id);
       // sign_messages isn't known for min-channels
       if (c->is_verified != is_verified) {
         c->is_verified = is_verified;
@@ -9476,6 +9529,9 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
     return;
   }
 
+  if (is_in_news) {
+    channel.left_ = false;
+  }
   DialogParticipantStatus status = [&] {
     if (channel.creator_) {
       bool is_anonymous = channel.admin_rights_ != nullptr && channel.admin_rights_->anonymous_;
@@ -9564,14 +9620,14 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
     on_update_channel_bot_verification_icon(c, channel_id, CustomEmojiId(channel.bot_verification_icon_));
   }
   if (c->join_to_send != join_to_send || c->join_request != join_request ||
-      c->monoforum_channel_id != monoforum_channel_id || c->linked_community_id != linked_community_id) {
+      c->monoforum_channel_id != monoforum_channel_id) {
     c->join_to_send = join_to_send;
     c->join_request = join_request;
     c->monoforum_channel_id = monoforum_channel_id;
-    c->linked_community_id = linked_community_id;
 
     c->need_save_to_database = true;
   }
+  on_update_channel_linked_community_id(c, channel_id, linked_community_id);
   if (c->is_verified != is_verified || c->sign_messages != sign_messages ||
       c->show_message_sender != show_message_sender || c->autotranslation != autotranslation) {
     c->is_verified = is_verified;
@@ -9605,7 +9661,8 @@ void ChatManager::on_get_channel(telegram_api::channel &channel, const char *sou
                 std::move(channel.usernames_)));  // uses status, must be called after on_update_channel_status
   on_update_channel_has_location(c, channel_id, channel.has_geo_);
   on_update_channel_noforwards(c, channel_id, channel.noforwards_);
-  on_update_channel_is_forum(c, channel_id, is_forum, is_forum_tabs);
+  on_update_channel_is_forum(c, channel_id, is_forum, is_forum_tabs, is_forum_sidebar);
+  on_update_channel_is_in_news(c, channel_id, is_in_news);
   on_update_channel_emoji_status(c, channel_id, EmojiStatus::get_emoji_status(std::move(channel.emoji_status_)));
   if (!td_->auth_manager_->is_bot() && !channel.stories_hidden_min_) {
     on_update_channel_stories_hidden(c, channel_id, channel.stories_hidden_);
@@ -9755,6 +9812,7 @@ void ChatManager::on_get_channel_forbidden(telegram_api::channelForbidden &chann
   // on_update_channel_usernames(c, channel_id, Usernames());  // don't know if channel usernames are empty, so don't update it
   // on_update_channel_has_location(c, channel_id, false);
   on_update_channel_noforwards(c, channel_id, false);
+  on_update_channel_is_in_news(c, channel_id, false);
   on_update_channel_emoji_status(c, channel_id, nullptr);
   on_update_channel_bot_verification_icon(c, channel_id, CustomEmojiId());
   td_->messages_manager_->on_update_dialog_group_call(DialogId(channel_id), false, false, "on_get_channel_forbidden");
@@ -9864,8 +9922,8 @@ td_api::object_ptr<td_api::updateSupergroup> ChatManager::get_update_unknown_sup
   bool is_megagroup = min_channel == nullptr ? false : min_channel->is_megagroup_;
   return td_api::make_object<td_api::updateSupergroup>(td_api::make_object<td_api::supergroup>(
       channel_id.get(), nullptr, 0, DialogParticipantStatus::Banned(0, string()).get_chat_member_status_object(nullptr),
-      0, 0, false, false, false, false, false, !is_megagroup, false, false, !is_megagroup, false, false, false, false,
-      nullptr, false, false, nullptr, 0, nullptr));
+      0, 0, false, false, false, false, false, false, !is_megagroup, false, false, !is_megagroup, false, false, false,
+      false, nullptr, false, false, false, nullptr, 0, nullptr));
 }
 
 int64 ChatManager::get_supergroup_id_object(ChannelId channel_id, const char *source) const {
@@ -9904,10 +9962,12 @@ td_api::object_ptr<td_api::supergroup> ChatManager::get_supergroup_object(Channe
       channel_id.get(), c->usernames.get_usernames_object(), c->date,
       get_channel_status(c).get_chat_member_status_object(nullptr), c->participant_count, c->boost_level,
       c->autotranslation, c->has_linked_channel, c->has_location, c->sign_messages, c->show_message_sender,
-      get_channel_join_to_send(c), get_channel_join_request(c), c->is_slow_mode_enabled, !c->is_megagroup,
-      c->is_gigagroup, c->is_forum, c->is_monoforum, c->is_admined_monoforum, get_channel_verification_status_object(c),
-      c->broadcast_messages_allowed, c->is_forum_tabs, get_restriction_info_object(c->restriction_reasons),
-      c->paid_message_star_count, get_channel_active_story_state(c).get_active_story_state_object());
+      c->is_in_news, get_channel_join_to_send(c), get_channel_join_request(c), c->is_slow_mode_enabled,
+      !c->is_megagroup, c->is_gigagroup, c->is_forum, c->is_monoforum, c->is_admined_monoforum,
+      get_channel_verification_status_object(c), c->broadcast_messages_allowed,
+      c->is_forum_tabs && !c->is_forum_sidebar, c->is_forum_sidebar,
+      get_restriction_info_object(c->restriction_reasons), c->paid_message_star_count,
+      get_channel_active_story_state(c).get_active_story_state_object());
 }
 
 td_api::object_ptr<td_api::supergroupFullInfo> ChatManager::get_supergroup_full_info_object(

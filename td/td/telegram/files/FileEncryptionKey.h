@@ -7,7 +7,6 @@
 #pragma once
 
 #include "td/utils/common.h"
-#include "td/utils/logging.h"
 #include "td/utils/Slice.h"
 #include "td/utils/StringBuilder.h"
 #include "td/utils/tl_helpers.h"
@@ -76,13 +75,13 @@ struct FileEncryptionKey {
     td::parse(key_iv_, parser);
     if (key_iv_.empty()) {
       type_ = Type::None;
-    } else {
-      if (type_ == Type::Secure) {
-        if (key_iv_.size() != 64) {
-          LOG(ERROR) << "Have wrong key size " << key_iv_.size();
-        }
-      }
-      type_ = type;
+      return;
+    }
+    type_ = type;
+    if (!is_valid()) {
+      key_iv_.clear();
+      type_ = Type::None;
+      parser.set_error("Invalid file encryption key");
     }
   }
 
@@ -91,6 +90,8 @@ struct FileEncryptionKey {
   }
 
  private:
+  bool is_valid() const;
+
   string key_iv_;  // TODO wrong alignment is possible
   Type type_ = Type::None;
 };

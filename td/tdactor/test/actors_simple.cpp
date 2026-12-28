@@ -258,7 +258,7 @@ TEST(Actors, simple_migrate) {
   sb.clear();
   sb2.clear();
 
-  td::ConcurrentScheduler scheduler(2, 0);
+  td::ConcurrentScheduler scheduler(2);
   auto pong = scheduler.create_actor_unsafe<Pong>(2, "Pong").release();
   scheduler.create_actor_unsafe<Ping>(1, "Ping", pong).release();
   scheduler.start();
@@ -302,7 +302,7 @@ class OpenClose final : public td::Actor {
 };
 
 TEST(Actors, open_close) {
-  td::ConcurrentScheduler scheduler(2, 0);
+  td::ConcurrentScheduler scheduler(2);
   int cnt = 10000;  // TODO(perf) optimize
   scheduler.create_actor_unsafe<OpenClose>(1, "A", cnt).release();
   scheduler.create_actor_unsafe<OpenClose>(2, "B", cnt).release();
@@ -427,7 +427,7 @@ class LinkTokenMasterActor final : public td::Actor {
 };
 
 TEST(Actors, link_token) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   auto cnt = 100000;
   scheduler.create_actor_unsafe<LinkTokenMasterActor>(0, "A", cnt).release();
   scheduler.start();
@@ -486,7 +486,7 @@ class LaterMasterActor final : public td::Actor {
 
 TEST(Actors, later) {
   sb.clear();
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<LaterMasterActor>(0, "A").release();
   scheduler.start();
   while (scheduler.run_main(10)) {
@@ -506,7 +506,9 @@ class MultiPromise2 final : public td::Actor {
     td::MultiPromiseActorSafe multi_promise{"MultiPromiseActor2"};
     multi_promise.add_promise(std::move(promise));
     for (int i = 0; i < 10; i++) {
-      td::create_actor<td::SleepActor>("Sleep", 0.1, multi_promise.get_promise()).release();
+      td::create_actor<td::SleepActor>("Sleep", 0.1, [promise = multi_promise.get_promise()]() mutable {
+        promise.set_value(td::Unit());
+      }).release();
     }
   }
 };
@@ -524,7 +526,7 @@ class MultiPromise1 final : public td::Actor {
 };
 
 TEST(Actors, MultiPromise) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<MultiPromise1>(0, "A").release();
   scheduler.start();
   while (scheduler.run_main(10)) {
@@ -545,7 +547,7 @@ class FastPromise final : public td::Actor {
 };
 
 TEST(Actors, FastPromise) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<FastPromise>(0, "A").release();
   scheduler.start();
   while (scheduler.run_main(10)) {
@@ -564,7 +566,7 @@ class StopInTeardown final : public td::Actor {
 };
 
 TEST(Actors, stop_in_teardown) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<StopInTeardown>(0, "A").release();
   scheduler.start();
   while (scheduler.run_main(10)) {
@@ -575,13 +577,11 @@ TEST(Actors, stop_in_teardown) {
 class AlwaysWaitForMailbox final : public td::Actor {
  public:
   void start_up() final {
-    td::create_actor<td::SleepActor>("Sleep", 0.1,
-                                     td::PromiseCreator::lambda([actor_id = actor_id(this), ptr = this](td::Unit) {
-                                       td::send_closure(actor_id, &AlwaysWaitForMailbox::g);
-                                       td::send_closure(actor_id, &AlwaysWaitForMailbox::g);
-                                       CHECK(!ptr->was_f_);
-                                     }))
-        .release();
+    td::create_actor<td::SleepActor>("Sleep", 0.1, [actor_id = actor_id(this), ptr = this] {
+      td::send_closure(actor_id, &AlwaysWaitForMailbox::g);
+      td::send_closure(actor_id, &AlwaysWaitForMailbox::g);
+      CHECK(!ptr->was_f_);
+    }).release();
   }
 
   void f() {
@@ -597,7 +597,7 @@ class AlwaysWaitForMailbox final : public td::Actor {
 };
 
 TEST(Actors, always_wait_for_mailbox) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<AlwaysWaitForMailbox>(0, "A").release();
   scheduler.start();
   while (scheduler.run_main(10)) {
@@ -607,7 +607,7 @@ TEST(Actors, always_wait_for_mailbox) {
 
 #if !TD_THREAD_UNSUPPORTED && !TD_EVENTFD_UNSUPPORTED
 TEST(Actors, send_from_other_threads) {
-  td::ConcurrentScheduler scheduler(1, 0);
+  td::ConcurrentScheduler scheduler(1);
   int thread_n = 10;
   class Listener final : public td::Actor {
    public:
@@ -674,7 +674,7 @@ class MultiPromiseSendClosureLaterTest final : public td::Actor {
 };
 
 TEST(Actors, MultiPromiseSendClosureLater) {
-  td::ConcurrentScheduler scheduler(0, 0);
+  td::ConcurrentScheduler scheduler(0);
   scheduler.create_actor_unsafe<MultiPromiseSendClosureLaterTest>(0, "MultiPromiseSendClosureLaterTest").release();
   scheduler.start();
   while (scheduler.run_main(1)) {

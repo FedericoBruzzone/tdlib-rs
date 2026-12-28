@@ -304,7 +304,7 @@ class GetRequestedWebViewButtonQuery final : public Td::ResultHandler {
     const auto keyboard_button = KeyboardButton(std::move(ptr));
     const auto *requested_dialog_type = keyboard_button.get_requested_dialog_type();
     if (requested_dialog_type == nullptr) {
-      LOG(ERROR) << to_string(ptr);
+      LOG(ERROR) << "Receive " << keyboard_button;
       return on_error(Status::Error(500, "Receive invalid button type"));
     }
     td_->inline_queries_manager_->on_get_requested_web_view_button(bot_user_id_, prepared_button_id_,
@@ -524,7 +524,7 @@ Result<tl_object_ptr<telegram_api::InputBotInlineMessage>> InlineQueriesManager:
     return Status::Error(400, "Inline message must be non-empty");
   }
   TRY_RESULT(reply_markup, get_inline_reply_markup(std::move(reply_markup_ptr), td_->auth_manager_->is_bot(), true));
-  auto input_reply_markup = get_input_reply_markup(td_->user_manager_.get(), reply_markup);
+  auto input_reply_markup = get_input_reply_markup(td_, reply_markup);
 
   auto constructor_id = input_message_content->get_id();
   if (constructor_id == td_api::inputMessageText::ID) {
@@ -582,6 +582,46 @@ Result<tl_object_ptr<telegram_api::InputBotInlineMessage>> InlineQueriesManager:
   if (constructor_id == td_api::inputMessageVenue::ID) {
     TRY_RESULT(venue, process_input_message_venue(std::move(input_message_content)));
     return venue.get_input_bot_inline_message_media_venue(std::move(input_reply_markup));
+  }
+  if (constructor_id == td_api::inputMessageWidget::ID) {
+    auto input_widget = static_cast<td_api::inputMessageWidget *>(input_message_content.get());
+    if (input_widget->width_ < 0 || input_widget->height_ < 0) {
+      return Status::Error(400, "Invalid widget size specified");
+    }
+    if (!clean_input_string(input_widget->html_)) {
+      return Status::Error(400, "Widget HTML code must be encoded in UTF-8");
+    }
+    if (input_widget->html_.empty()) {
+      return Status::Error(400, "Widget HTML code must be non-empty");
+    }
+    if (!clean_input_string(input_widget->public_data_)) {
+      return Status::Error(400, "Widget public data must be encoded in UTF-8");
+    }
+    if (!clean_input_string(input_widget->chat_data_)) {
+      return Status::Error(400, "Widget chat data must be encoded in UTF-8");
+    }
+    TRY_RESULT(caption, get_formatted_text(td_, td_->dialog_manager_->get_my_dialog_id(),
+                                           std::move(input_widget->caption_), true, true, true, false));
+    auto entities = get_input_message_entities(td_->user_manager_.get(), caption.entities, "get_inline_message");
+    return telegram_api::make_object<telegram_api::inputBotInlineMessageWidget>(
+        0, input_widget->allow_queries_, input_widget->is_shared_, input_widget->show_caption_above_media_,
+        input_widget->width_, input_widget->height_, input_widget->html_, input_widget->public_data_,
+        input_widget->chat_data_, std::move(input_reply_markup), caption.text, std::move(entities));
+  }
+  if (constructor_id == td_api::inputMessageSharedWidget::ID) {
+    auto input_widget = static_cast<td_api::inputMessageSharedWidget *>(input_message_content.get());
+    if (input_widget->widget_id_ == 0) {
+      return Status::Error(400, "Invalid widget identifier specified");
+    }
+    if (!clean_input_string(input_widget->chat_data_)) {
+      return Status::Error(400, "Widget chat data must be encoded in UTF-8");
+    }
+    TRY_RESULT(caption, get_formatted_text(td_, td_->dialog_manager_->get_my_dialog_id(),
+                                           std::move(input_widget->caption_), true, true, true, false));
+    auto entities = get_input_message_entities(td_->user_manager_.get(), caption.entities, "get_inline_message");
+    return telegram_api::make_object<telegram_api::inputBotInlineMessageWidgetId>(
+        0, input_widget->show_caption_above_media_, input_widget->widget_id_, input_widget->chat_data_,
+        std::move(input_reply_markup), caption.text, std::move(entities));
   }
   if (constructor_id == allowed_media_content_id) {
     TRY_RESULT(caption, get_formatted_text(td_, td_->dialog_manager_->get_my_dialog_id(),
@@ -761,6 +801,9 @@ void InlineQueriesManager::save_prepared_keyboard_button(UserId user_id,
                                                          td_api::object_ptr<td_api::keyboardButton> &&button,
                                                          Promise<string> &&promise) {
   TRY_RESULT_PROMISE(promise, input_user, td_->user_manager_->get_input_user(user_id));
+  if (button == nullptr) {
+    return promise.set_error(400, "Button must be non-empty");
+  }
   TRY_RESULT_PROMISE(promise, keyboard_button, KeyboardButton::get_keyboard_button(std::move(button), true));
 
   td_->create_handler<SavePreparedKeyboardButtonQuery>(std::move(promise))
@@ -979,12 +1022,15 @@ Result<tl_object_ptr<telegram_api::InputBotInlineResult>> InlineQueriesManager::
     }
     case td_api::inputInlineQueryResultGame::ID: {
       auto game = move_tl_object_as<td_api::inputInlineQueryResultGame>(result);
+      if (!clean_input_string(game->id_) || !clean_input_string(game->game_short_name_)) {
+        return Status::Error(400, "Strings must be encoded in UTF-8");
+      }
       auto r_reply_markup = get_inline_reply_markup(std::move(game->reply_markup_), true, true);
       if (r_reply_markup.is_error()) {
         return r_reply_markup.move_as_error();
       }
 
-      auto input_reply_markup = get_input_reply_markup(td_->user_manager_.get(), r_reply_markup.ok());
+      auto input_reply_markup = get_input_reply_markup(td_, r_reply_markup.ok());
       return make_tl_object<telegram_api::inputBotInlineResultGame>(
           game->id_, game->game_short_name_,
           make_tl_object<telegram_api::inputBotInlineMessageGame>(0, std::move(input_reply_markup)));
@@ -1118,6 +1164,9 @@ Result<tl_object_ptr<telegram_api::InputBotInlineResult>> InlineQueriesManager::
       UNREACHABLE();
       break;
   }
+  if (!clean_input_string(id)) {
+    return Status::Error(400, "Strings must be encoded in UTF-8");
+  }
   if (r_inline_message.is_error()) {
     return r_inline_message.move_as_error();
   }
@@ -1164,7 +1213,7 @@ Result<tl_object_ptr<telegram_api::InputBotInlineResult>> InlineQueriesManager::
   }
   tl_object_ptr<telegram_api::inputWebDocument> thumbnail;
   if (!thumbnail_url.empty()) {
-    if (!clean_input_string(thumbnail_url)) {
+    if (!clean_input_string(thumbnail_url) || !clean_input_string(thumbnail_type)) {
       return Status::Error(400, "Strings must be encoded in UTF-8");
     }
     vector<telegram_api::object_ptr<telegram_api::DocumentAttribute>> attributes;
@@ -1435,6 +1484,8 @@ tl_object_ptr<td_api::thumbnail> copy(const td_api::thumbnail &obj) {
         return td_api::make_object<td_api::thumbnailFormatMpeg4>();
       case td_api::thumbnailFormatGif::ID:
         return td_api::make_object<td_api::thumbnailFormatGif>();
+      case td_api::thumbnailFormatWebm::ID:
+        return td_api::make_object<td_api::thumbnailFormatWebm>();
       default:
         UNREACHABLE();
         return nullptr;
@@ -1745,35 +1796,6 @@ td_api::object_ptr<td_api::thumbnail> InlineQueriesManager::register_thumbnail(
                               thumbnail.type == 'g' ? PhotoFormat::Gif : PhotoFormat::Jpeg);
 }
 
-string InlineQueriesManager::get_web_document_url(const tl_object_ptr<telegram_api::WebDocument> &web_document_ptr) {
-  if (web_document_ptr == nullptr) {
-    return {};
-  }
-
-  Slice url;
-  switch (web_document_ptr->get_id()) {
-    case telegram_api::webDocument::ID: {
-      auto web_document = static_cast<const telegram_api::webDocument *>(web_document_ptr.get());
-      url = web_document->url_;
-      break;
-    }
-    case telegram_api::webDocumentNoProxy::ID: {
-      auto web_document = static_cast<const telegram_api::webDocumentNoProxy *>(web_document_ptr.get());
-      url = web_document->url_;
-      break;
-    }
-    default:
-      UNREACHABLE();
-  }
-
-  auto r_http_url = parse_url(url);
-  if (r_http_url.is_error()) {
-    LOG(ERROR) << "Can't parse URL " << url;
-    return {};
-  }
-  return r_http_url.ok().get_url();
-}
-
 string InlineQueriesManager::get_web_document_content_type(
     const tl_object_ptr<telegram_api::WebDocument> &web_document_ptr) {
   if (web_document_ptr == nullptr) {
@@ -2017,6 +2039,10 @@ td_api::object_ptr<td_api::InlineQueryResult> InlineQueriesManager::get_inline_q
           auto latitude_longitude = split(Slice(result->description_));
           Location l(td_, to_double(latitude_longitude.first), to_double(latitude_longitude.second), 0.0, 0);
           location->location_ = l.get_location_object();
+        }
+        if (location->location_ == nullptr) {
+          LOG(ERROR) << "Receive invalid location in the result of inline query";
+          break;
         }
         location->thumbnail_ = register_thumbnail(std::move(result->thumb_));
 

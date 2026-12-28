@@ -29,7 +29,6 @@ namespace td {
 
 class GetBotRecommendationsQuery final : public Td::ResultHandler {
   Promise<telegram_api::object_ptr<telegram_api::users_Users>> promise_;
-  UserId bot_user_id_;
 
  public:
   explicit GetBotRecommendationsQuery(Promise<telegram_api::object_ptr<telegram_api::users_Users>> &&promise)
@@ -37,7 +36,6 @@ class GetBotRecommendationsQuery final : public Td::ResultHandler {
   }
 
   void send(UserId bot_user_id) {
-    bot_user_id_ = bot_user_id;
 
     auto r_bot_input_user = td_->user_manager_->get_input_user(bot_user_id);
     if (r_bot_input_user.is_error()) {
@@ -345,7 +343,7 @@ void BotRecommendationManager::on_get_bot_recommendations(
 
   if (G()->use_message_database()) {
     G()->td_db()->get_sqlite_pmc()->set(get_bot_recommendations_database_key(bot_user_id),
-                                        log_event_store(recommended_bots).as_slice().str(), Promise<Unit>());
+                                        log_event_store(recommended_bots, true).as_slice().str(), Promise<Unit>());
   }
 
   finish_load_bot_recommendations_queries(bot_user_id, total_count, std::move(bot_user_ids));

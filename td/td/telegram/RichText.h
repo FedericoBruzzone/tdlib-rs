@@ -62,7 +62,8 @@ class RichText {
     MentionName,
     Diff,
     Button,
-    TonAddress
+    TonAddress,
+    Size
   };
   Type type_ = Type::Plain;
   string content_;
@@ -76,6 +77,8 @@ class RichText {
   unique_ptr<InlineKeyboardButton> button_;
 
   RichText get_quote_fragment_impl(size_t &pos, size_t begin, size_t end) const;
+
+  bool has_valid_text_count() const;
 
  public:
   RichText() = default;
@@ -122,6 +125,8 @@ class RichText {
   bool is_bot_command() const;
 
   bool is_hashtag() const;
+
+  const string *get_login_button_url(int64 button_id) const;
 
   RichText clone(CloneWebPageBlockContext &context, bool skip_texts = false) const;
 

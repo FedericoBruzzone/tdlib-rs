@@ -94,7 +94,7 @@ class FileNode {
   }
   void drop_local_location();
   void set_local_location(const LocalFileLocation &local, int64 prefix_offset, int64 ready_prefix_size);
-  void set_new_remote_location(NewRemoteFileLocation remote);
+  void set_new_remote_location(NewRemoteFileLocation new_remote);
   void delete_partial_remote_location();
   void set_partial_remote_location(PartialRemoteFileLocation remote);
 
@@ -566,7 +566,7 @@ class FileManager final : public Actor {
                                        Promise<> promise);
   void external_file_generate_finish(int64 generation_id, Status status, Promise<> promise);
 
-  Result<FileId> from_persistent_id(CSlice persistent_id, FileType file_type) TD_WARN_UNUSED_RESULT;
+  Result<FileId> from_persistent_id(Slice persistent_id, FileType file_type) TD_WARN_UNUSED_RESULT;
   FileView get_file_view(FileId file_id) const;
   FileView get_sync_file_view(FileId file_id);
   td_api::object_ptr<td_api::file> get_file_object(FileId file_id);
@@ -854,6 +854,9 @@ class FileManager final : public Actor {
   };
   FlatHashMap<FileId, FileDownloadRequests, FileIdHash> file_download_requests_;
 
+  FlatHashMap<int64, uint64> pending_internal_download_generations_;
+  uint64 current_internal_download_generation_ = 0;
+
   struct FileUploadInfo {
     int8 upload_priority_{0};
     uint64 upload_order_{0};
@@ -921,7 +924,7 @@ class FileManager final : public Actor {
   void on_user_file_download_finished(FileId file_id);
 
   void download_impl(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
-                     int32 new_priority, int64 offset, int64 limit, Status check_status,
+                     int32 new_priority, int64 offset, int64 limit, Status check_status, uint64 download_generation,
                      Promise<td_api::object_ptr<td_api::file>> promise);
 
   std::shared_ptr<DownloadCallback> extract_download_callback(FileId file_id, int64 internal_download_id);

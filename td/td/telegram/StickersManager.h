@@ -126,8 +126,6 @@ class StickersManager final : public Actor {
 
   void load_ton_gift_sticker_set(Promise<Unit> &&promise);
 
-  void load_ton_gift_sticker(int64 ton_count, Promise<td_api::object_ptr<td_api::sticker>> &&promise);
-
   void register_ton_gift(int64 ton_count, MessageFullId message_full_id, const char *source);
 
   void unregister_ton_gift(int64 ton_count, MessageFullId message_full_id, const char *source);
@@ -167,6 +165,9 @@ class StickersManager final : public Actor {
   void get_custom_emoji_stickers(vector<CustomEmojiId> custom_emoji_ids, bool use_database,
                                  Promise<td_api::object_ptr<td_api::stickers>> &&promise);
 
+  void get_custom_emoji_stickers_unlimited(vector<CustomEmojiId> custom_emoji_ids,
+                                           Promise<td_api::object_ptr<td_api::stickers>> &&promise);
+
   void get_default_custom_emoji_stickers(StickerListType sticker_list_type, bool force_reload,
                                          Promise<td_api::object_ptr<td_api::stickers>> &&promise);
 
@@ -185,7 +186,7 @@ class StickersManager final : public Actor {
   void create_sticker(FileId file_id, FileId premium_animation_file_id, string minithumbnail, PhotoSize thumbnail,
                       Dimensions dimensions, telegram_api::object_ptr<telegram_api::documentAttributeSticker> sticker,
                       telegram_api::object_ptr<telegram_api::documentAttributeCustomEmoji> custom_emoji,
-                      StickerFormat sticker_format, MultiPromiseActor *load_data_multipromise_ptr);
+                      StickerFormat format, MultiPromiseActor *load_data_multipromise_ptr);
 
   bool has_secret_input_media(FileId sticker_file_id) const;
 
@@ -209,8 +210,6 @@ class StickersManager final : public Actor {
   vector<StickerSetId> get_installed_sticker_sets(StickerType sticker_type, Promise<Unit> &&promise);
 
   static bool has_webp_thumbnail(const vector<tl_object_ptr<telegram_api::PhotoSize>> &thumbnails);
-
-  StickerSetId get_sticker_set_id(const tl_object_ptr<telegram_api::InputStickerSet> &set_ptr);
 
   StickerSetId add_sticker_set(tl_object_ptr<telegram_api::InputStickerSet> &&set_ptr);
 
@@ -396,8 +395,6 @@ class StickersManager final : public Actor {
   vector<FileId> get_favorite_stickers(Promise<Unit> &&promise);
 
   void add_favorite_sticker(const tl_object_ptr<td_api::InputFile> &input_file, Promise<Unit> &&promise);
-
-  void add_favorite_sticker_by_id(FileId sticker_id);
 
   void remove_favorite_sticker(const tl_object_ptr<td_api::InputFile> &input_file, Promise<Unit> &&promise);
 
@@ -646,9 +643,6 @@ class StickersManager final : public Actor {
   void on_load_custom_emojis(string emoji, int64 hash, vector<CustomEmojiId> custom_emoji_ids,
                              Result<td_api::object_ptr<td_api::stickers>> &&result);
 
-  void get_custom_emoji_stickers_unlimited(vector<CustomEmojiId> custom_emoji_ids,
-                                           Promise<td_api::object_ptr<td_api::stickers>> &&promise);
-
   void on_get_custom_emoji_stickers_unlimited(vector<CustomEmojiId> custom_emoji_ids,
                                               Promise<td_api::object_ptr<td_api::stickers>> &&promise);
 
@@ -804,8 +798,6 @@ class StickersManager final : public Actor {
 
   int64 get_favorite_stickers_hash() const;
 
-  void add_favorite_sticker_impl(FileId sticker_id, bool add_on_server, Promise<Unit> &&promise);
-
   void load_favorite_stickers(Promise<Unit> &&promise);
 
   void on_load_favorite_stickers_from_database(const string &value);
@@ -884,8 +876,6 @@ class StickersManager final : public Actor {
 
   void return_premium_gift_sticker(int32 month_count, int64 star_count,
                                    Promise<td_api::object_ptr<td_api::sticker>> &&promise);
-
-  void return_ton_gift_sticker(int64 ton_count, Promise<td_api::object_ptr<td_api::sticker>> &&promise);
 
   static FileId get_premium_gift_option_sticker_id(const StickerSet *sticker_set, int32 month_count);
 

@@ -11,6 +11,7 @@
 #include "td/telegram/BusinessConnectionId.h"
 #include "td/telegram/ChannelId.h"
 #include "td/telegram/ChatReactions.h"
+#include "td/telegram/CommunityId.h"
 #include "td/telegram/DialogDate.h"
 #include "td/telegram/DialogDb.h"
 #include "td/telegram/DialogFilterDialogInfo.h"
@@ -31,7 +32,6 @@
 #include "td/telegram/InputGroupCallId.h"
 #include "td/telegram/logevent/LogEventHelper.h"
 #include "td/telegram/MessageContentDupType.h"
-#include "td/telegram/MessageContentType.h"
 #include "td/telegram/MessageCopyOptions.h"
 #include "td/telegram/MessageDb.h"
 #include "td/telegram/MessageEffectId.h"
@@ -114,6 +114,7 @@
 
 namespace td {
 
+class AiComposeStyle;
 struct BinlogEvent;
 class BusinessBotManageBar;
 class ChatTheme;
@@ -164,10 +165,7 @@ class MessagesManager final : public Actor {
 
   static bool is_invalid_poll_message(const telegram_api::Message *message);
 
-  static bool process_send_message_fail_error(int32 &error_code, string &error_message, DialogId dialog_id, bool is_bot,
-                                              MessageContentType content_type);
-
-  static int64 get_required_paid_message_star_count(int32 error_code, CSlice error_message);
+  static int64 get_required_paid_message_star_count(int32 error_code, Slice error_message);
 
   static int32 get_message_date(const tl_object_ptr<telegram_api::Message> &message_ptr);
 
@@ -204,10 +202,6 @@ class MessagesManager final : public Actor {
                                              vector<tl_object_ptr<telegram_api::searchResultsCalendarPeriod>> &&periods,
                                              Promise<td_api::object_ptr<td_api::messageCalendar>> &&promise);
 
-  void on_get_call_messages(MessageId from_message_id, int32 limit, MessageSearchFilter filter, int32 total_count,
-                            vector<telegram_api::object_ptr<telegram_api::Message>> &&messages,
-                            Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void on_get_dialog_messages_search_result(DialogId dialog_id, MessageTopic message_topic, const string &query,
                                             DialogId sender_dialog_id, MessageId from_message_id, int32 offset,
                                             int32 limit, MessageSearchFilter filter, const ReactionType &tag,
@@ -217,14 +211,15 @@ class MessagesManager final : public Actor {
 
   void on_failed_dialog_messages_search(DialogId dialog_id, int64 random_id);
 
-  void on_get_dialog_message_count(DialogId dialog_id, MessageTopic message_topic, MessageSearchFilter filter,
-                                   int32 total_count, Promise<int32> &&promise);
+  void on_get_dialog_message_count(DialogId dialog_id, MessageSearchFilter filter, int32 total_count);
 
   void on_get_scheduled_server_messages(DialogId dialog_id, uint32 generation,
                                         vector<tl_object_ptr<telegram_api::Message>> &&messages, bool is_not_modified);
 
   MessageFullId on_get_message(DialogId dialog_id, telegram_api::object_ptr<telegram_api::Message> message_ptr,
                                bool from_update, bool is_scheduled, const char *source);
+
+  MessageFullId on_get_message_from_database(const MessageDbMessage &message, const char *source);
 
   void open_secret_message(SecretChatId secret_chat_id, int64 random_id, Promise<Unit> &&promise);
 
@@ -238,7 +233,7 @@ class MessagesManager final : public Actor {
   void delete_secret_chat_history(SecretChatId secret_chat_id, bool remove_from_dialog_list, MessageId last_message_id,
                                   Promise<Unit> &&promise);
 
-  void read_secret_chat_outbox(SecretChatId secret_chat_id, int32 up_to_date, int32 read_date);
+  void read_secret_chat_outbox(SecretChatId secret_chat_id, int32 up_to_date, int32 read_date, Promise<Unit> &&promise);
 
   void on_update_secret_chat_state(SecretChatId secret_chat_id, SecretChatState state);
 
@@ -272,6 +267,8 @@ class MessagesManager final : public Actor {
                                       telegram_api::object_ptr<telegram_api::DraftMessage> &&draft_message,
                                       int32 try_count = 0);
 
+  void on_update_dialog_ai_compose_style(DialogId dialog_id, unique_ptr<AiComposeStyle> &&ai_compose_style);
+
   void on_update_dialog_is_pinned(FolderId folder_id, DialogId dialog_id, bool is_pinned);
 
   void on_update_pinned_dialogs(FolderId folder_id);
@@ -292,7 +289,7 @@ class MessagesManager final : public Actor {
 
   void on_update_dialog_business_bot_removed(DialogId dialog_id);
 
-  void on_update_dialog_last_pinned_message_id(DialogId dialog_id, MessageId last_pinned_message_id);
+  void on_update_dialog_last_pinned_message_id(DialogId dialog_id, MessageId pinned_message_id);
 
   void on_update_dialog_background(DialogId dialog_id, telegram_api::object_ptr<telegram_api::WallPaper> &&wallpaper);
 
@@ -321,6 +318,8 @@ class MessagesManager final : public Actor {
   void on_update_dialog_message_ttl(DialogId dialog_id, MessageTtl message_ttl);
 
   MessageId get_message_id_of_ephemeral_message_id(DialogId dialog_id, EphemeralMessageId ephemeral_message_id);
+
+  bool is_bot_ephemeral_message_channel(DialogId dialog_id) const;
 
   EphemeralMessageId get_ephemeral_message_id_of_message_id(MessageFullId message_full_id);
 
@@ -376,6 +375,11 @@ class MessagesManager final : public Actor {
       MessageFullId message_full_id,
       vector<telegram_api::object_ptr<telegram_api::MessageExtendedMedia>> extended_media);
 
+  Result<std::pair<string, int64>> get_message_widget_public_data(MessageFullId message_full_id);
+
+  void on_update_message_widget_data(MessageFullId message_full_id, string &&public_data, int64 public_data_hash,
+                                     string &&chat_data, bool update_chat_data);
+
   void on_external_update_message_content(MessageFullId message_full_id, const char *source,
                                           bool expect_no_message = false, bool need_reregister = false);
 
@@ -401,13 +405,17 @@ class MessagesManager final : public Actor {
 
   void read_history_outbox(DialogId dialog_id, MessageId max_message_id, int32 read_date = -1);
 
-  void delete_messages(DialogId dialog_id, const vector<MessageId> &message_ids, bool revoke, Promise<Unit> &&promise);
+  void delete_messages(DialogId dialog_id, const vector<MessageId> &input_message_ids, bool revoke,
+                       Promise<Unit> &&promise);
 
   void on_messages_deleted(DialogId dialog_id, const vector<MessageId> &message_ids);
 
+  void delete_database_messages(DialogId dialog_id, DialogId sender_dialog_id,
+                                vector<MessageDbDialogMessage> &&messages);
+
   void on_failed_message_deletion(DialogId dialog_id, const vector<int32> &server_message_ids);
 
-  void on_scheduled_messages_deleted(DialogId dialog_id, const vector<MessageId> &message_ids);
+  void on_failed_ephemeral_message_deletion(DialogId dialog_id, EphemeralMessageId ephemeral_message_id);
 
   void on_failed_scheduled_message_deletion(DialogId dialog_id, const vector<MessageId> &message_ids);
 
@@ -450,6 +458,10 @@ class MessagesManager final : public Actor {
   MessageId get_dialog_last_read_inbox_message_id(DialogId dialog_id) const;
 
   bool get_dialog_has_last_message(DialogId dialog_id) const;
+
+  bool get_dialog_has_outgoing_messages(DialogId dialog_id) const;
+
+  bool get_dialog_is_marked_as_spam(DialogId dialog_id) const;
 
   DialogId get_dialog_default_send_message_as_dialog_id(DialogId dialog_id) const;
 
@@ -667,6 +679,9 @@ class MessagesManager final : public Actor {
   void translate_message_rich_message(MessageFullId message_full_id, const string &to_language_code, const string &tone,
                                       Promise<td_api::object_ptr<td_api::richMessage>> &&promise);
 
+  void translate_news_feed_messages(const vector<MessageFullId> &message_full_ids, const string &to_language_code,
+                                    Promise<td_api::object_ptr<td_api::formattedTexts>> &&promise);
+
   bool is_message_edited_recently(MessageFullId message_full_id, int32 seconds);
 
   struct ReportDialogFromActionBar {
@@ -757,8 +772,6 @@ class MessagesManager final : public Actor {
 
   td_api::object_ptr<td_api::draftMessage> get_my_dialog_draft_message_object() const;
 
-  unique_ptr<DraftMessage> get_dialog_draft_message(DialogId dialog_id) const;
-
   tl_object_ptr<td_api::messages> get_dialog_history(DialogId dialog_id, MessageId from_message_id, int32 offset,
                                                      int32 limit, int left_tries, bool only_local,
                                                      Promise<Unit> &&promise);
@@ -803,9 +816,6 @@ class MessagesManager final : public Actor {
                                MessageSearchFilter filter,
                                Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
 
-  void search_call_messages(const string &offset, int32 limit, bool only_missed,
-                            Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void load_active_live_location_messages(Promise<Unit> &&promise);
 
   void get_dialog_message_by_date(DialogId dialog_id, int32 date,
@@ -824,8 +834,7 @@ class MessagesManager final : public Actor {
       telegram_api::object_ptr<telegram_api::messages_searchResultsPositions> positions,
       Promise<td_api::object_ptr<td_api::messagePositions>> &&promise);
 
-  void get_dialog_message_count(DialogId dialog_id, const td_api::object_ptr<td_api::MessageTopic> &topic_id,
-                                MessageSearchFilter filter, bool return_local, Promise<int32> &&promise);
+  int32 get_dialog_message_count_local(DialogId dialog_id, MessageSearchFilter filter) const;
 
   void get_dialog_message_position(MessageFullId message_full_id, MessageSearchFilter filter,
                                    const td_api::object_ptr<td_api::MessageTopic> &topic_id, Promise<int32> &&promise);
@@ -872,6 +881,10 @@ class MessagesManager final : public Actor {
                                                            const vector<MessageFullId> &message_full_ids,
                                                            bool skip_not_found, const char *source);
 
+  static td_api::object_ptr<td_api::messages> get_messages_object(int32 total_count,
+                                                                  vector<tl_object_ptr<td_api::message>> &&messages,
+                                                                  bool skip_not_found);
+
   void process_pts_update(tl_object_ptr<telegram_api::Update> &&update_ptr);
 
   void skip_old_pending_pts_update(tl_object_ptr<telegram_api::Update> &&update, int32 new_pts, int32 old_pts,
@@ -904,6 +917,13 @@ class MessagesManager final : public Actor {
 
   void on_update_notification_scope_is_muted(NotificationSettingsScope scope, bool is_muted);
 
+  void on_update_dialog_community_notification_settings(DialogId dialog_id, CommunityId community_id,
+                                                        const DialogNotificationSettings &old_settings,
+                                                        const DialogNotificationSettings &new_settings);
+
+  void on_update_dialog_linked_community_id(DialogId dialog_id, CommunityId old_linked_community_id,
+                                            CommunityId new_linked_community_id);
+
   void on_update_dialog_notify_settings(DialogId dialog_id,
                                         tl_object_ptr<telegram_api::peerNotifySettings> &&peer_notify_settings,
                                         const char *source);
@@ -915,6 +935,8 @@ class MessagesManager final : public Actor {
   void hide_dialog_action_bar(DialogId dialog_id);
 
   void remove_dialog_action_bar(DialogId dialog_id, Promise<Unit> &&promise);
+
+  void on_dialog_marked_as_not_spam(DialogId dialog_id);
 
   void reload_dialog_action_bar(DialogId dialog_id, const char *source, bool is_repair = true);
 
@@ -1342,6 +1364,7 @@ class MessagesManager final : public Actor {
     uint32 available_reactions_generation = 0;
     MessageTtl message_ttl;
     unique_ptr<DraftMessage> draft_message;
+    unique_ptr<AiComposeStyle> ai_compose_style;
     unique_ptr<DialogActionBar> action_bar;
     unique_ptr<BusinessBotManageBar> business_bot_manage_bar;
     LogEventIdWithGeneration save_draft_message_log_event_id;
@@ -1415,6 +1438,7 @@ class MessagesManager final : public Actor {
     bool is_forum_tabs = false;
     bool view_as_messages = false;
     bool is_marked_as_unread = false;
+    bool is_marked_as_spam = false;
     bool is_blocked = false;
     bool is_is_blocked_inited = false;
     bool is_blocked_for_stories = false;
@@ -1758,9 +1782,6 @@ class MessagesManager final : public Actor {
   static std::pair<DialogId, unique_ptr<Message>> create_message(Td *td, MessageInfo &&message_info,
                                                                  bool is_guest_message, const char *source);
 
-  void get_dialog_message_count_from_server(DialogId dialog_id, MessageTopic message_topic, MessageSearchFilter filter,
-                                            Promise<int32> &&promise);
-
   MessageFullId on_get_message(MessageInfo &&message_info, const bool from_update, const char *source);
 
   Result<InputMessageContent> process_input_message_content(
@@ -1776,14 +1797,16 @@ class MessagesManager final : public Actor {
                                              unique_ptr<MessageContent> &&content, bool invert_media,
                                              bool suppress_reply_info, unique_ptr<MessageForwardInfo> forward_info,
                                              DialogId real_forward_from_dialog_id, bool is_copy,
-                                             DialogId send_as_dialog_id, bool is_quick_reply_message);
+                                             DialogId send_as_dialog_id, bool is_quick_reply_message,
+                                             bool is_ephemeral = false);
 
   Message *get_message_to_send(Dialog *d, const MessageTopic &message_topic, MessageInputReplyTo &&input_reply_to,
                                const MessageSendOptions &options, unique_ptr<MessageContent> &&content,
                                bool invert_media, bool *need_update_dialog_pos, bool suppress_reply_info = false,
                                unique_ptr<MessageForwardInfo> forward_info = nullptr,
                                DialogId real_forward_from_dialog_id = DialogId(), bool is_copy = false,
-                               DialogId send_as_dialog_id = DialogId(), bool is_quick_reply_message = false);
+                               DialogId send_as_dialog_id = DialogId(), bool is_quick_reply_message = false,
+                               bool is_ephemeral = false);
 
   int64 begin_send_message(DialogId dialog_id, const Message *m);
 
@@ -1848,7 +1871,7 @@ class MessagesManager final : public Actor {
   void update_dialog_pinned_messages_from_updates(DialogId dialog_id, const vector<MessageId> &message_ids,
                                                   bool is_pin);
 
-  bool update_message_is_pinned(Dialog *d, Message *m, bool is_pin, const char *source);
+  bool update_message_is_pinned(Dialog *d, Message *m, bool is_pinned, const char *source);
 
   vector<FileUploadId> *get_message_file_upload_ids(DialogId dialog_id, const Message *m, bool is_thumbnail) const;
 
@@ -1878,7 +1901,7 @@ class MessagesManager final : public Actor {
                                             vector<MessageId> message_ids, vector<int64> random_ids,
                                             Promise<Unit> &&promise);
 
-  void send_forward_message_query(int32 flags, DialogId to_dialog_id, MessageTopic messages_topic,
+  void send_forward_message_query(int32 flags, DialogId to_dialog_id, MessageTopic message_topic,
                                   const MessageInputReplyTo input_reply_to, DialogId from_dialog_id,
                                   telegram_api::object_ptr<telegram_api::InputPeer> as_input_peer, vector<int32> ids,
                                   bool is_ephemeral, MessageId single_message_id, vector<int64> random_ids,
@@ -2011,8 +2034,6 @@ class MessagesManager final : public Actor {
   bool get_message_has_protected_content(DialogId dialog_id, const Message *m) const;
 
   bool can_add_message_offer(DialogId dialog_id, const Message *m, bool only_new, bool only_edit) const;
-
-  bool can_add_message_poll_option(DialogId dialog_id, const Message *m) const;
 
   bool can_add_message_tasks(DialogId dialog_id, const Message *m, int32 task_count) const;
 
@@ -2196,7 +2217,7 @@ class MessagesManager final : public Actor {
   void read_message_thread_history_on_server(Dialog *d, MessageId top_thread_message_id, MessageId max_message_id,
                                              MessageId last_message_id);
 
-  void read_secret_chat_outbox_inner(DialogId dialog_id, int32 up_to_date, int32 read_date);
+  void read_secret_chat_outbox_inner(DialogId dialog_id, int32 up_to_date, int32 read_date, Promise<Unit> &&promise);
 
   void set_dialog_max_unavailable_message_id(DialogId dialog_id, MessageId max_unavailable_message_id, bool from_update,
                                              const char *source);
@@ -2328,7 +2349,11 @@ class MessagesManager final : public Actor {
 
   void delete_all_dialog_notifications(Dialog *d, MessageId max_message_id, const char *source);
 
-  void delete_all_dialog_messages_from_database(Dialog *d, MessageId max_message_id, const char *source);
+  DialogId get_database_deletion_sender_dialog_id(DialogId dialog_id, const Message *m) const;
+
+  void delete_stale_database_message(Dialog *d, MessageId message_id, const Message *m);
+
+  void add_deleted_message_id(Dialog *d, MessageId message_id, const Message *m);
 
   void delete_message_from_database(Dialog *d, MessageId message_id, const Message *m, bool is_permanently_deleted,
                                     const char *source);
@@ -2369,7 +2394,9 @@ class MessagesManager final : public Actor {
                                           NotificationId prev_last_notification_id,
                                           Result<vector<Notification>> result);
 
-  void do_delete_message_log_event(const DeleteMessageLogEvent &log_event) const;
+  void do_delete_message_log_event(const DeleteMessageLogEvent &log_event);
+
+  void on_delete_message_log_event_finished(MessageFullId message_full_id, uint64 log_event_id);
 
   int64 get_message_reply_to_random_id(const Dialog *d, const Message *m) const;
 
@@ -2393,9 +2420,13 @@ class MessagesManager final : public Actor {
 
   void register_message_reply(DialogId dialog_id, const Message *m);
 
+  void register_message_reply_media_timestamps(DialogId dialog_id, const Message *m);
+
   void reregister_message_reply(DialogId dialog_id, const Message *m);
 
   void unregister_message_reply(DialogId dialog_id, const Message *m);
+
+  void unregister_message_reply_media_timestamps(DialogId dialog_id, const Message *m);
 
   void send_update_new_message(const Dialog *d, const Message *m);
 
@@ -2493,6 +2524,8 @@ class MessagesManager final : public Actor {
 
   void send_update_chat_draft_message(Dialog *d);
 
+  void send_update_chat_text_composition_parameters(const Dialog *d);
+
   void send_update_last_message_if_needed(const Dialog *d, const Message *m, const char *source) const;
 
   void send_update_chat_last_message(Dialog *d, const char *source);
@@ -2573,10 +2606,6 @@ class MessagesManager final : public Actor {
   td_api::object_ptr<td_api::message> get_message_object(DialogId dialog_id, const Message *m,
                                                          const char *source) const;
 
-  static td_api::object_ptr<td_api::messages> get_messages_object(int32 total_count,
-                                                                  vector<tl_object_ptr<td_api::message>> &&messages,
-                                                                  bool skip_not_found);
-
   td_api::object_ptr<td_api::updateActiveLiveLocationMessages> get_update_active_live_location_messages_object() const;
 
   static bool need_unread_counter(int64 dialog_order);
@@ -2642,19 +2671,21 @@ class MessagesManager final : public Actor {
 
   void set_dialog_is_marked_as_unread(Dialog *d, bool is_marked_as_unread);
 
+  void set_dialog_is_marked_as_spam(Dialog *d, bool is_marked_as_spam);
+
   void set_dialog_is_translatable(Dialog *d, bool is_translatable);
 
   void set_dialog_is_blocked(Dialog *d, bool is_blocked, bool is_blocked_for_stories);
 
   void set_dialog_has_bots(Dialog *d, bool has_bots);
 
-  void set_dialog_last_pinned_message_id(Dialog *d, MessageId last_pinned_message_id);
+  void set_dialog_last_pinned_message_id(Dialog *d, MessageId pinned_message_id);
 
   void drop_dialog_last_pinned_message_id(Dialog *d);
 
   void set_dialog_background(Dialog *d, BackgroundInfo &&background_info);
 
-  void set_dialog_chat_theme(Dialog *d, ChatTheme &&chat_theme);
+  void set_dialog_chat_theme(Dialog *d, ChatTheme &&theme);
 
   void set_dialog_pending_join_requests(Dialog *d, int32 pending_join_request_count,
                                         vector<UserId> pending_join_request_user_ids);
@@ -2695,6 +2726,13 @@ class MessagesManager final : public Actor {
 
   void update_dialog_unmute_timeout(Dialog *d, bool &old_use_default, int32 &old_mute_until, bool new_use_default,
                                     int32 new_mute_until);
+
+  void update_dialog_muted_unread_count(Dialog *d, bool is_muted, const char *source);
+
+  void on_dialog_default_notification_settings_changed(Dialog *d,
+                                                       const DialogNotificationSettings *old_community_settings,
+                                                       const DialogNotificationSettings *new_community_settings,
+                                                       const char *source);
 
   void on_dialog_unmute(DialogId dialog_id);
 
@@ -2858,8 +2896,8 @@ class MessagesManager final : public Actor {
   Message *on_get_message_from_database(Dialog *d, const MessageDbDialogMessage &message, bool is_scheduled,
                                         const char *source);
 
-  Message *on_get_message_from_database(Dialog *d, MessageId message_id, const BufferSlice &value, bool is_scheduled,
-                                        const char *source);
+  Message *on_get_message_from_database(Dialog *d, MessageId expected_message_id, const BufferSlice &value,
+                                        bool is_scheduled, const char *source);
 
   vector<MessageId> on_get_messages_from_database(Dialog *d, vector<MessageDbDialogMessage> &&messages,
                                                   MessageId first_message_id, bool &have_error, const char *source);
@@ -2971,10 +3009,6 @@ class MessagesManager final : public Actor {
   void on_message_db_fts_result(Result<MessageDbFtsResult> result, string offset, int32 limit,
                                 Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
 
-  void on_message_db_calls_result(Result<MessageDbCallsResult> result, MessageId first_db_message_id,
-                                  MessageId offset_message_id, int32 limit, MessageSearchFilter filter,
-                                  Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void process_viewed_message(Dialog *d, const vector<MessageId> &viewed_message_ids, bool is_first);
 
   void on_load_active_live_location_message_full_ids_from_database(string value);
@@ -3034,6 +3068,13 @@ class MessagesManager final : public Actor {
 
   bool update_dialog_draft_message(Dialog *d, unique_ptr<DraftMessage> &&draft_message, bool from_update,
                                    bool need_update_dialog_pos, bool need_delete_files, bool from_database);
+
+  void set_dialog_ai_compose_style(Dialog *d, unique_ptr<AiComposeStyle> &&ai_compose_style);
+
+  void on_get_ai_compose_style_tone_name(DialogId dialog_id, uint64 generation,
+                                         unique_ptr<AiComposeStyle> &&ai_compose_style, Result<string> r_tone_name);
+
+  void do_set_dialog_ai_compose_style(Dialog *d, unique_ptr<AiComposeStyle> &&ai_compose_style);
 
   void clear_dialog_draft_by_sent_message(Dialog *d, const Message *m, bool need_update_dialog_pos);
 
@@ -3207,9 +3248,6 @@ class MessagesManager final : public Actor {
 
   unique_ptr<Dialog> parse_dialog(DialogId dialog_id, const BufferSlice &value, const char *source);
 
-  void load_calls_db_state();
-  void save_calls_db_state();
-
   void add_message_dependencies(Dependencies &dependencies, const Message *m) const;
 
   void do_get_dialog_send_message_as_dialog_ids(DialogId dialog_id,
@@ -3264,8 +3302,6 @@ class MessagesManager final : public Actor {
   std::shared_ptr<UploadMediaCallback> upload_media_callback_;
   std::shared_ptr<UploadThumbnailCallback> upload_thumbnail_callback_;
 
-  double last_channel_pts_jump_warning_time_ = 0;
-
   struct UploadedFileInfo {
     MessageFullId message_full_id;
     int32 media_pos;
@@ -3313,6 +3349,7 @@ class MessagesManager final : public Actor {
     }
   };
   std::unordered_set<TtlNode, TtlNodeHash> ttl_nodes_;
+  FlatHashMap<DialogId, int32, DialogIdHash> pending_ttl_read_history_counts_;
   KHeap<double> ttl_heap_;
   Slot ttl_slot_;
 
@@ -3325,11 +3362,14 @@ class MessagesManager final : public Actor {
   FlatHashMap<int64, MessageFullId> being_sent_messages_;  // message_random_id -> message
 
   MessageHashMap<MessageId> update_message_ids_;  // new_message_id -> temporary_id
+
   FlatHashMap<EphemeralMessageFullId, MessageId, EphemeralMessageFullIdHash> update_ephemeral_message_ids_;
 
   FlatHashMap<MessageFullId, MessageId, MessageFullIdHash> messages_to_restore_;  // new_message_id -> temporary_id
 
   FlatHashMap<MessageFullId, vector<Promise<Unit>>, MessageFullIdHash> awaited_message_full_ids_;
+
+  MessageHashMap<vector<uint64>> delete_message_log_event_ids_;
 
   const char *debug_add_message_to_dialog_fail_reason_ = "";
 
@@ -3395,6 +3435,9 @@ class MessagesManager final : public Actor {
   FlatHashMap<NotificationGroupId, DialogId, NotificationGroupIdHash> notification_group_id_to_dialog_id_;
 
   uint64 current_message_edit_generation_ = 0;
+
+  FlatHashMap<DialogId, uint64, DialogIdHash> pending_dialog_ai_compose_style_generations_;
+  uint64 current_ai_compose_style_generation_ = 0;
 
   std::unordered_set<DialogListId, DialogListIdHash> postponed_unread_message_count_updates_;
   std::unordered_set<DialogListId, DialogListIdHash> postponed_unread_chat_count_updates_;
@@ -3511,19 +3554,6 @@ class MessagesManager final : public Actor {
   };
   FlatHashMap<DialogId, MessageIds, DialogIdHash> dialog_bot_command_message_ids_;
 
-  struct CallsDbState {
-    std::array<MessageId, 2> first_calls_database_message_id_by_index;
-    std::array<int32, 2> message_count_by_index;
-
-    template <class StorerT>
-    void store(StorerT &storer) const;
-
-    template <class ParserT>
-    void parse(ParserT &parser);
-  };
-
-  CallsDbState calls_db_state_;
-
   int64 viewed_live_location_task_id_ = 0;
   FlatHashMap<int64, MessageFullId> viewed_live_location_tasks_;  // task_id -> task
   FlatHashMap<DialogId, FlatHashMap<MessageId, int64, MessageIdHash>, DialogIdHash>
@@ -3592,6 +3622,7 @@ class MessagesManager final : public Actor {
   DialogSource sponsored_dialog_source_;
 
   MessageFullId being_readded_message_full_id_;
+  bool is_sent_message_being_deleted_ = false;
 
   DialogId being_added_dialog_id_;
   DialogId being_added_by_new_message_dialog_id_;

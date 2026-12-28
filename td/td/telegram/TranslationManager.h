@@ -17,11 +17,13 @@
 #include "td/actor/actor.h"
 
 #include "td/utils/common.h"
+#include "td/utils/FlatHashMap.h"
 #include "td/utils/Promise.h"
 #include "td/utils/Status.h"
 
 namespace td {
 
+class AiComposeStyle;
 class Td;
 
 class TranslationManager final : public Actor {
@@ -46,6 +48,15 @@ class TranslationManager final : public Actor {
 
   void translate_text(InputText &&text, MessageFullId message_full_id, const string &to_language_code, string tone,
                       Promise<td_api::object_ptr<td_api::formattedText>> &&promise);
+
+  struct InputMessage {
+    MessageFullId message_full_id_;
+    bool skip_bot_commands_ = true;
+    int32 max_media_timestamp_ = -1;
+  };
+
+  void translate_news_feed_messages(vector<InputMessage> &&input_messages, const string &to_language_code,
+                                    Promise<td_api::object_ptr<td_api::formattedTexts>> &&promise);
 
   struct InputRichMessage {
     RichMessage message_;
@@ -86,6 +97,12 @@ class TranslationManager final : public Actor {
   void proofread_rich_message_with_ai(td_api::object_ptr<td_api::inputRichMessage> &&message,
                                       Promise<td_api::object_ptr<td_api::richMessage>> &&promise);
 
+  void fix_recognized_text_with_ai(td_api::object_ptr<td_api::formattedText> &&text,
+                                   Promise<td_api::object_ptr<td_api::formattedText>> &&promise);
+
+  void fix_recognized_rich_message_with_ai(td_api::object_ptr<td_api::inputRichMessage> &&message,
+                                           Promise<td_api::object_ptr<td_api::richMessage>> &&promise);
+
   void reload_ai_compose_tones(Promise<Unit> &&promise);
 
   void on_get_ai_compose_tones(telegram_api::object_ptr<telegram_api::aicompose_Tones> &&tones_ptr);
@@ -100,6 +117,11 @@ class TranslationManager final : public Actor {
 
   void search_tone(const string &name, Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise);
 
+  void get_ai_compose_tone_name(int64 tone_id, int64 tone_access_hash, Promise<string> &&promise);
+
+  Result<unique_ptr<AiComposeStyle>> get_ai_compose_style(
+      td_api::object_ptr<td_api::textCompositionParameters> &&text_composition_parameters) const;
+
   void get_tone_example(const string &name, int32 num,
                         Promise<td_api::object_ptr<td_api::textCompositionStyleExample>> &&promise);
 
@@ -110,21 +132,31 @@ class TranslationManager final : public Actor {
   void get_current_state(vector<td_api::object_ptr<td_api::Update>> &updates) const;
 
  private:
+  static constexpr size_t MAX_TRANSLATED_NEWS_FEED_MESSAGES = 20;
+
   void start_up() final;
 
   void tear_down() final;
 
   Result<InputText> get_input_text(td_api::object_ptr<td_api::formattedText> &&text) const;
 
-  Result<InputRichMessage> get_input_rich_message(td_api::object_ptr<td_api::inputRichMessage> &&text) const;
+  Result<InputRichMessage> get_input_rich_message(td_api::object_ptr<td_api::inputRichMessage> &&message) const;
 
   void on_get_translated_texts(vector<telegram_api::object_ptr<telegram_api::textWithEntities>> texts,
                                bool skip_bot_commands, int32 max_media_timestamp,
                                Promise<td_api::object_ptr<td_api::formattedText>> &&promise);
 
+  void on_get_translated_news_feed_messages(vector<telegram_api::object_ptr<telegram_api::textWithEntities>> texts,
+                                            vector<InputMessage> &&input_messages,
+                                            Promise<td_api::object_ptr<td_api::formattedTexts>> &&promise);
+
   void on_get_translated_rich_messages(vector<telegram_api::object_ptr<telegram_api::richMessage>> rich_messages,
                                        bool skip_bot_commands,
                                        Promise<td_api::object_ptr<td_api::richMessage>> &&promise);
+
+  static Status check_prompt_length(const string &prompt);
+
+  static Status check_tone_title_and_prompt(const string &title, const string &prompt);
 
   void do_create_tone(const string &title, CustomEmojiId custom_emoji_id, const string &prompt, bool show_creator,
                       Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise);
@@ -132,14 +164,21 @@ class TranslationManager final : public Actor {
   void do_update_tone(const string &name, const string &title, CustomEmojiId custom_emoji_id, const string &prompt,
                       bool show_creator, Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise);
 
+  static telegram_api::object_ptr<telegram_api::InputAiComposeTone> get_recognized_speech_input_ai_compose_tone();
+
   static string get_ai_compose_tones_key();
 
   void send_update_text_composition_styles() const;
+
+  void on_get_ai_compose_tone_name(int64 tone_id, Result<td_api::object_ptr<td_api::textCompositionStyle>> r_style);
 
   Td *td_;
   ActorShared<> parent_;
 
   AiComposeTones ai_compose_tones_;
+
+  FlatHashMap<int64, string> ai_compose_tone_names_;
+  FlatHashMap<int64, vector<Promise<string>>> get_ai_compose_tone_name_queries_;
 };
 
 }  // namespace td

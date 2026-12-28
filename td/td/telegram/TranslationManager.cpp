@@ -7,6 +7,7 @@
 #include "td/telegram/TranslationManager.h"
 
 #include "td/telegram/AccessRights.h"
+#include "td/telegram/AiComposeStyle.h"
 #include "td/telegram/AiComposeTone.hpp"
 #include "td/telegram/AiComposeToneExample.h"
 #include "td/telegram/AuthManager.h"
@@ -19,6 +20,7 @@
 #include "td/telegram/files/FileManager.h"
 #include "td/telegram/Global.h"
 #include "td/telegram/logevent/LogEvent.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/Td.h"
 #include "td/telegram/TdDb.h"
 #include "td/telegram/telegram_api.h"
@@ -27,7 +29,9 @@
 #include "td/utils/algorithm.h"
 #include "td/utils/buffer.h"
 #include "td/utils/logging.h"
+#include "td/utils/SliceBuilder.h"
 #include "td/utils/Status.h"
+#include "td/utils/utf8.h"
 
 namespace td {
 
@@ -74,6 +78,43 @@ class TranslateTextQuery final : public Td::ResultHandler {
       result.push_back(telegram_api::make_object<telegram_api::textWithEntities>(string(), Auto()));
       return promise_.set_value(std::move(result));
     }
+    promise_.set_error(std::move(status));
+  }
+};
+
+class TranslatePostsQuery final : public Td::ResultHandler {
+  Promise<vector<telegram_api::object_ptr<telegram_api::textWithEntities>>> promise_;
+
+ public:
+  explicit TranslatePostsQuery(Promise<vector<telegram_api::object_ptr<telegram_api::textWithEntities>>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(const vector<MessageFullId> &message_full_ids, const string &to_language_code) {
+    vector<telegram_api::object_ptr<telegram_api::InputFeedPost>> posts;
+    for (const auto &message_full_id : message_full_ids) {
+      auto input_peer = td_->dialog_manager_->get_input_peer(message_full_id.get_dialog_id(), AccessRights::Read);
+      if (input_peer == nullptr) {
+        return on_error(Status::Error(400, "Can't access the chat"));
+      }
+      posts.push_back(telegram_api::make_object<telegram_api::inputFeedPost>(
+          std::move(input_peer), message_full_id.get_message_id().get_server_message_id().get()));
+    }
+    send_query(G()->net_query_creator().create(telegram_api::feed_translatePosts(std::move(posts), to_language_code)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::feed_translatePosts>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto ptr = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for TranslatePostsQuery: " << to_string(ptr);
+    promise_.set_value(std::move(ptr->result_));
+  }
+
+  void on_error(Status status) final {
     promise_.set_error(std::move(status));
   }
 };
@@ -304,6 +345,7 @@ class GetToneQuery final : public Td::ResultHandler {
     LOG(INFO) << "Receive result for GetToneQuery: " << to_string(ptr);
     switch (ptr->get_id()) {
       case telegram_api::aicompose_tonesNotModified::ID:
+        LOG(ERROR) << "Receive " << to_string(ptr);
         break;
       case telegram_api::aicompose_tones::ID: {
         auto update = AiComposeTones(td_, telegram_api::move_object_as<telegram_api::aicompose_tones>(ptr))
@@ -311,12 +353,12 @@ class GetToneQuery final : public Td::ResultHandler {
         if (update->styles_.size() == 1u) {
           return promise_.set_value(std::move(update->styles_[0]));
         }
+        LOG(ERROR) << "Receive " << to_string(update);
         break;
       }
       default:
         UNREACHABLE();
     }
-    LOG(ERROR) << "Receive " << to_string(ptr);
     promise_.set_value(nullptr);
   }
 
@@ -686,6 +728,48 @@ void TranslationManager::on_get_translated_texts(vector<telegram_api::object_ptr
       get_formatted_text_object(td_->user_manager_.get(), formatted_text, skip_bot_commands, max_media_timestamp));
 }
 
+void TranslationManager::translate_news_feed_messages(vector<InputMessage> &&input_messages,
+                                                      const string &to_language_code,
+                                                      Promise<td_api::object_ptr<td_api::formattedTexts>> &&promise) {
+  if (input_messages.size() > MAX_TRANSLATED_NEWS_FEED_MESSAGES) {
+    return promise.set_error(400, "Too many messages specified");
+  }
+  if (input_messages.empty()) {
+    return promise.set_value(td_api::make_object<td_api::formattedTexts>());
+  }
+  auto message_full_ids =
+      transform(input_messages, [](const InputMessage &input_message) { return input_message.message_full_id_; });
+  auto query_promise = PromiseCreator::lambda(
+      [actor_id = actor_id(this), input_messages = std::move(input_messages), promise = std::move(promise)](
+          Result<vector<telegram_api::object_ptr<telegram_api::textWithEntities>>> result) mutable {
+        if (result.is_error()) {
+          return promise.set_error(result.move_as_error());
+        }
+        send_closure(actor_id, &TranslationManager::on_get_translated_news_feed_messages, result.move_as_ok(),
+                     std::move(input_messages), std::move(promise));
+      });
+  td_->create_handler<TranslatePostsQuery>(std::move(query_promise))->send(message_full_ids, to_language_code);
+}
+
+void TranslationManager::on_get_translated_news_feed_messages(
+    vector<telegram_api::object_ptr<telegram_api::textWithEntities>> texts, vector<InputMessage> &&input_messages,
+    Promise<td_api::object_ptr<td_api::formattedTexts>> &&promise) {
+  TRY_STATUS_PROMISE(promise, G()->close_status());
+  if (texts.size() != input_messages.size()) {
+    return promise.set_error(500, "Receive invalid number of results");
+  }
+  vector<td_api::object_ptr<td_api::formattedText>> result;
+  for (size_t i = 0; i < texts.size(); i++) {
+    const auto &input_message = input_messages[i];
+    auto formatted_text =
+        get_formatted_text(td_->user_manager_.get(), std::move(texts[i]), input_message.max_media_timestamp_ == -1,
+                           true, "on_get_translated_news_feed_messages");
+    result.push_back(get_formatted_text_object(td_->user_manager_.get(), formatted_text,
+                                               input_message.skip_bot_commands_, input_message.max_media_timestamp_));
+  }
+  promise.set_value(td_api::make_object<td_api::formattedTexts>(std::move(result)));
+}
+
 Result<TranslationManager::InputRichMessage> TranslationManager::get_input_rich_message(
     td_api::object_ptr<td_api::inputRichMessage> &&message) const {
   TRY_RESULT(rich_message, RichMessage::get_rich_message(td_, DialogId(), std::move(message), false));
@@ -748,7 +832,7 @@ void TranslationManager::compose_message_with_ai(td_api::object_ptr<td_api::form
                                                  const string &translate_to_language_code, string tone, bool emojify,
                                                  Promise<td_api::object_ptr<td_api::formattedText>> &&promise) {
   TRY_RESULT_PROMISE(promise, input_text, get_input_text(std::move(text)));
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(tone));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(tone, true));
   td_->create_handler<ComposeMessageWithAiQuery>(std::move(promise))
       ->send(input_text, translate_to_language_code, std::move(input_tone), emojify);
 }
@@ -774,8 +858,9 @@ void TranslationManager::compose_rich_message_with_ai(td_api::object_ptr<td_api:
   TRY_RESULT_PROMISE(promise, input_rich_message, get_input_rich_message(std::move(message)));
   telegram_api::object_ptr<telegram_api::InputAiComposeTone> input_tone;
   if (custom_prompt.empty()) {
-    TRY_RESULT_PROMISE_ASSIGN(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(tone));
+    TRY_RESULT_PROMISE_ASSIGN(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(tone, true));
   } else {
+    TRY_STATUS_PROMISE(promise, check_prompt_length(custom_prompt));
     input_tone = telegram_api::make_object<telegram_api::inputAiComposeToneSingleUse>(custom_prompt);
   }
   do_compose_rich_message_with_ai(true, std::move(input_rich_message), translate_to_language_code,
@@ -784,6 +869,7 @@ void TranslationManager::compose_rich_message_with_ai(td_api::object_ptr<td_api:
 
 void TranslationManager::create_rich_message_with_ai(const string &prompt, const string &language_code, bool emojify,
                                                      Promise<td_api::object_ptr<td_api::richMessage>> &&promise) {
+  TRY_STATUS_PROMISE(promise, check_prompt_length(prompt));
   do_compose_rich_message_with_ai(false, InputRichMessage(), language_code,
                                   telegram_api::make_object<telegram_api::inputAiComposeToneSingleUse>(prompt), emojify,
                                   false, std::move(promise));
@@ -796,14 +882,35 @@ void TranslationManager::proofread_rich_message_with_ai(td_api::object_ptr<td_ap
                                   std::move(promise));
 }
 
+telegram_api::object_ptr<telegram_api::InputAiComposeTone>
+TranslationManager::get_recognized_speech_input_ai_compose_tone() {
+  return telegram_api::make_object<telegram_api::inputAiComposeToneDefault>("voice");
+}
+
+void TranslationManager::fix_recognized_text_with_ai(td_api::object_ptr<td_api::formattedText> &&text,
+                                                     Promise<td_api::object_ptr<td_api::formattedText>> &&promise) {
+  TRY_RESULT_PROMISE(promise, input_text, get_input_text(std::move(text)));
+  td_->create_handler<ComposeMessageWithAiQuery>(std::move(promise))
+      ->send(input_text, string(), get_recognized_speech_input_ai_compose_tone(), false);
+}
+
+void TranslationManager::fix_recognized_rich_message_with_ai(
+    td_api::object_ptr<td_api::inputRichMessage> &&message,
+    Promise<td_api::object_ptr<td_api::richMessage>> &&promise) {
+  TRY_RESULT_PROMISE(promise, input_rich_message, get_input_rich_message(std::move(message)));
+  do_compose_rich_message_with_ai(true, std::move(input_rich_message), string(),
+                                  get_recognized_speech_input_ai_compose_tone(), false, false, std::move(promise));
+}
+
 string TranslationManager::get_ai_compose_tones_key() {
   return "ai_compose_styles";
 }
 
 void TranslationManager::reload_ai_compose_tones(Promise<Unit> &&promise) {
-  if (td_->auth_manager_->is_authorized() && !td_->auth_manager_->is_bot()) {
-    td_->create_handler<GetAiComposeTonesQuery>(std::move(promise))->send(ai_compose_tones_.get_hash());
+  if (!td_->auth_manager_->is_authorized() || td_->auth_manager_->is_bot()) {
+    return promise.set_value(Unit());
   }
+  td_->create_handler<GetAiComposeTonesQuery>(std::move(promise))->send(ai_compose_tones_.get_hash());
 }
 
 void TranslationManager::on_get_ai_compose_tones(telegram_api::object_ptr<telegram_api::aicompose_Tones> &&tones_ptr) {
@@ -822,7 +929,7 @@ void TranslationManager::on_get_ai_compose_tones(telegram_api::object_ptr<telegr
       }
       ai_compose_tones_ = std::move(ai_compose_tones);
       G()->td_db()->get_binlog_pmc()->set(get_ai_compose_tones_key(),
-                                          log_event_store(ai_compose_tones_).as_slice().str());
+                                          log_event_store(ai_compose_tones_, false).as_slice().str());
       send_update_text_composition_styles();
       break;
     }
@@ -831,9 +938,32 @@ void TranslationManager::on_get_ai_compose_tones(telegram_api::object_ptr<telegr
   }
 }
 
+Status TranslationManager::check_prompt_length(const string &prompt) {
+  if (prompt.empty()) {
+    return Status::Error(400, "Prompt must be non-empty");
+  }
+  auto max_length = G()->get_option_integer("text_composition_style_prompt_length_max");
+  if (static_cast<int64>(utf8_length(prompt)) > max_length) {
+    return Status::Error(400, PSLICE() << "Prompt length must not exceed " << max_length);
+  }
+  return Status::OK();
+}
+
+Status TranslationManager::check_tone_title_and_prompt(const string &title, const string &prompt) {
+  if (title.empty()) {
+    return Status::Error(400, "Title must be non-empty");
+  }
+  auto max_title_length = G()->get_option_integer("text_composition_style_title_length_max");
+  if (static_cast<int64>(utf8_length(title)) > max_title_length) {
+    return Status::Error(400, PSLICE() << "Title length must not exceed " << max_title_length);
+  }
+  return check_prompt_length(prompt);
+}
+
 void TranslationManager::create_tone(const string &title, CustomEmojiId custom_emoji_id, const string &prompt,
                                      bool show_creator,
                                      Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise) {
+  TRY_STATUS_PROMISE(promise, check_tone_title_and_prompt(title, prompt));
   td_->user_manager_->get_me([actor_id = actor_id(this), title, custom_emoji_id, prompt, show_creator,
                               promise = std::move(promise)](Unit) mutable {
     send_closure(actor_id, &TranslationManager::do_create_tone, title, custom_emoji_id, prompt, show_creator,
@@ -851,12 +981,7 @@ void TranslationManager::do_create_tone(const string &title, CustomEmojiId custo
 void TranslationManager::update_tone(const string &name, const string &title, CustomEmojiId custom_emoji_id,
                                      const string &prompt, bool show_creator,
                                      Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise) {
-  if (title.empty()) {
-    return promise.set_error(400, "Title must be non-empty");
-  }
-  if (prompt.empty()) {
-    return promise.set_error(400, "Prompt must be non-empty");
-  }
+  TRY_STATUS_PROMISE(promise, check_tone_title_and_prompt(title, prompt));
   td_->user_manager_->get_me([actor_id = actor_id(this), name, title, custom_emoji_id, prompt, show_creator,
                               promise = std::move(promise)](Unit) mutable {
     send_closure(actor_id, &TranslationManager::do_update_tone, name, title, custom_emoji_id, prompt, show_creator,
@@ -868,35 +993,113 @@ void TranslationManager::do_update_tone(const string &name, const string &title,
                                         const string &prompt, bool show_creator,
                                         Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise) {
   TRY_STATUS_PROMISE(promise, G()->close_status());
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<UpdateToneQuery>(std::move(promise))
       ->send(std::move(input_tone), title, custom_emoji_id, prompt, show_creator);
 }
 
 void TranslationManager::delete_tone(const string &name, Promise<Unit> &&promise) {
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<DeleteToneQuery>(std::move(promise))->send(std::move(input_tone));
 }
 
 void TranslationManager::search_tone(const string &name,
                                      Promise<td_api::object_ptr<td_api::textCompositionStyle>> &&promise) {
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<GetToneQuery>(std::move(promise))->send(std::move(input_tone));
+}
+
+void TranslationManager::get_ai_compose_tone_name(int64 tone_id, int64 tone_access_hash, Promise<string> &&promise) {
+  if (tone_id == 0) {
+    return promise.set_error(400, "Invalid tone identifier");
+  }
+  auto tone_name = ai_compose_tones_.get_tone_name(tone_id);
+  if (!tone_name.empty()) {
+    return promise.set_value(std::move(tone_name));
+  }
+  auto it = ai_compose_tone_names_.find(tone_id);
+  if (it != ai_compose_tone_names_.end()) {
+    if (it->second.empty()) {
+      return promise.set_error(400, "Style not found");
+    }
+    return promise.set_value(string(it->second));
+  }
+
+  auto &promises = get_ai_compose_tone_name_queries_[tone_id];
+  promises.push_back(std::move(promise));
+  if (promises.size() != 1u) {
+    return;
+  }
+  auto query_promise = PromiseCreator::lambda(
+      [actor_id = actor_id(this), tone_id](Result<td_api::object_ptr<td_api::textCompositionStyle>> r_style) {
+        send_closure(actor_id, &TranslationManager::on_get_ai_compose_tone_name, tone_id, std::move(r_style));
+      });
+  td_->create_handler<GetToneQuery>(std::move(query_promise))
+      ->send(telegram_api::make_object<telegram_api::inputAiComposeToneID>(tone_id, tone_access_hash));
+}
+
+void TranslationManager::on_get_ai_compose_tone_name(int64 tone_id,
+                                                     Result<td_api::object_ptr<td_api::textCompositionStyle>> r_style) {
+  G()->ignore_result_if_closing(r_style);
+  auto it = get_ai_compose_tone_name_queries_.find(tone_id);
+  CHECK(it != get_ai_compose_tone_name_queries_.end());
+  auto promises = std::move(it->second);
+  get_ai_compose_tone_name_queries_.erase(it);
+  if (r_style.is_ok() && (r_style.ok() == nullptr || r_style.ok()->name_.empty())) {
+    r_style = Status::Error(500, "Receive invalid style");
+  }
+  if (r_style.is_error()) {
+    if (r_style.error().code() == 400) {
+      ai_compose_tone_names_[tone_id] = string();
+    }
+    return fail_promises(promises, r_style.move_as_error());
+  }
+  const auto &tone_name = r_style.ok()->name_;
+  ai_compose_tone_names_[tone_id] = tone_name;
+  for (auto &promise : promises) {
+    promise.set_value(string(tone_name));
+  }
+}
+
+Result<unique_ptr<AiComposeStyle>> TranslationManager::get_ai_compose_style(
+    td_api::object_ptr<td_api::textCompositionParameters> &&text_composition_parameters) const {
+  if (text_composition_parameters == nullptr) {
+    return nullptr;
+  }
+  auto &style_name = text_composition_parameters->style_name_;
+  auto &translate_to_language_code = text_composition_parameters->translate_to_language_code_;
+  if (!clean_input_string(style_name) || !clean_input_string(translate_to_language_code)) {
+    return Status::Error(400, "Strings must be encoded in UTF-8");
+  }
+  TRY_RESULT(input_tone, ai_compose_tones_.get_input_ai_compose_tone(style_name, true));
+  auto ai_compose_style = make_unique<AiComposeStyle>(telegram_api::make_object<telegram_api::inputAiComposeStyle>(
+      0, text_composition_parameters->add_emojis_, text_composition_parameters->fix_text_, std::move(input_tone),
+      translate_to_language_code));
+  if (ai_compose_style->is_empty()) {
+    return nullptr;
+  }
+  if (ai_compose_style->need_tone_name()) {
+    ai_compose_style->set_tone_name(style_name);
+  }
+  return std::move(ai_compose_style);
 }
 
 void TranslationManager::get_tone_example(const string &name, int32 num,
                                           Promise<td_api::object_ptr<td_api::textCompositionStyleExample>> &&promise) {
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  if (num < 0 || num >= G()->get_option_integer("text_composition_style_example_count")) {
+    return promise.set_error(400, "Invalid example number specified");
+  }
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<GetToneExampleQuery>(std::move(promise))->send(std::move(input_tone), num);
 }
 
 void TranslationManager::add_tone(const string &name, Promise<Unit> &&promise) {
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<SaveToneQuery>(std::move(promise))->send(std::move(input_tone), false);
 }
 
 void TranslationManager::remove_tone(const string &name, Promise<Unit> &&promise) {
-  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name));
+  TRY_RESULT_PROMISE(promise, input_tone, ai_compose_tones_.get_input_ai_compose_tone(name, false));
   td_->create_handler<SaveToneQuery>(std::move(promise))->send(std::move(input_tone), true);
 }
 

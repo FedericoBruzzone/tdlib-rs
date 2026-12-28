@@ -18,7 +18,7 @@ namespace td {
 class Td;
 
 class StarGiftResalePrice {
-  enum class Type : int32 { None, Star, Ton };
+  enum class Type : int32 { None, Star, Ton, Size };
   Type type_ = Type::None;
   int64 amount_ = 0;
 
@@ -61,7 +61,7 @@ class StarGiftResalePrice {
 
   telegram_api::object_ptr<telegram_api::StarsAmount> get_input_stars_amount() const;
 
-  td_api::object_ptr<td_api::GiftResalePrice> get_gift_resale_price_object() const;
+  td_api::object_ptr<td_api::GiftResalePrice> get_gift_resale_price_object(const Td *td) const;
 
   template <class StorerT>
   void store(StorerT &storer) const;

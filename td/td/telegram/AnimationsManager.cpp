@@ -26,9 +26,11 @@
 #include "td/db/SqliteKeyValueAsync.h"
 
 #include "td/utils/algorithm.h"
+#include "td/utils/format.h"
 #include "td/utils/logging.h"
 #include "td/utils/misc.h"
 #include "td/utils/Random.h"
+#include "td/utils/Slice.h"
 #include "td/utils/Time.h"
 #include "td/utils/tl_helpers.h"
 
@@ -443,20 +445,14 @@ class AnimationsManager::AnimationListLogEvent {
   template <class StorerT>
   void store(StorerT &storer) const {
     AnimationsManager *animations_manager = storer.context()->td().get_actor_unsafe()->animations_manager_.get();
-    td::store(narrow_cast<int32>(animation_ids.size()), storer);
-    for (auto animation_id : animation_ids) {
-      animations_manager->store_animation(animation_id, storer);
-    }
+    td::store(animation_ids, storer,
+              [&](FileId animation_id) { animations_manager->store_animation(animation_id, storer); });
   }
 
   template <class ParserT>
   void parse(ParserT &parser) {
     AnimationsManager *animations_manager = parser.context()->td().get_actor_unsafe()->animations_manager_.get();
-    int32 size = parser.fetch_int();
-    animation_ids.resize(size);
-    for (auto &animation_id : animation_ids) {
-      animation_id = animations_manager->parse_animation(parser);
-    }
+    td::parse(animation_ids, parser, [&] { return animations_manager->parse_animation(parser); });
   }
 };
 
@@ -532,7 +528,12 @@ void AnimationsManager::on_load_saved_animations_from_database(const string &val
   LOG(INFO) << "Successfully loaded saved animations of size " << value.size() << " from database";
 
   AnimationListLogEvent log_event;
-  log_event_parse(log_event, value).ensure();
+  auto status = log_event_parse(log_event, value);
+  if (status.is_error()) {
+    // can't happen unless database is broken
+    LOG(ERROR) << "Can't load saved animations: " << status << ' ' << format::as_hex_dump<4>(Slice(value));
+    return reload_saved_animations(true);
+  }
 
   on_load_saved_animations_finished(std::move(log_event.animation_ids), true);
 }
@@ -562,6 +563,9 @@ void AnimationsManager::on_get_saved_animations(
       return on_get_saved_animations_failed(true, Status::Error(500, "Failed to reload saved animations"));
     }
     LOG(INFO) << "Saved animations are not modified";
+    if (!are_saved_animations_loaded_) {
+      on_load_saved_animations_finished({});
+    }
     return;
   }
   CHECK(constructor_id == telegram_api::messages_savedGifs::ID);
@@ -813,7 +817,7 @@ void AnimationsManager::save_saved_animations_to_database() {
   if (G()->use_sqlite_pmc()) {
     LOG(INFO) << "Save saved animations to database";
     AnimationListLogEvent log_event(saved_animation_ids_);
-    G()->td_db()->get_sqlite_pmc()->set("ans", log_event_store(log_event).as_slice().str(), Auto());
+    G()->td_db()->get_sqlite_pmc()->set("ans", log_event_store(log_event, true).as_slice().str(), Auto());
   }
 }
 

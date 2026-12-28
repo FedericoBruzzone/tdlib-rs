@@ -19,7 +19,7 @@ namespace td {
 class Td;
 
 class RequestedDialogType {
-  enum class Type : int32 { User, Group, Channel, CreateBot };
+  enum class Type : int32 { User, Group, Channel, CreateBot, Size };
   Type type_ = Type::User;
   int32 button_id_ = 0;
   int32 max_quantity_ = 1;            // User only
@@ -57,7 +57,7 @@ class RequestedDialogType {
 
   explicit RequestedDialogType(td_api::object_ptr<td_api::keyboardButtonTypeRequestChat> &&request_dialog);
 
-  explicit RequestedDialogType(td_api::object_ptr<td_api::keyboardButtonTypeRequestManagedBot> &&request_dialog);
+  explicit RequestedDialogType(td_api::object_ptr<td_api::keyboardButtonTypeRequestManagedBot> &&request);
 
   RequestedDialogType(telegram_api::object_ptr<telegram_api::RequestPeerType> &&peer_type, int32 button_id,
                       int32 max_quantity);

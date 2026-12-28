@@ -10,6 +10,7 @@
 #include "td/telegram/files/FileSourceId.hpp"
 #include "td/telegram/Global.h"
 #include "td/telegram/logevent/LogEvent.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/TdDb.h"
 
 #include "td/actor/MultiPromise.h"
@@ -107,6 +108,13 @@ class DownloadManagerImpl final : public DownloadManager {
     }
 
     promise.set_value(Unit());
+  }
+
+  void get_current_state(vector<td_api::object_ptr<td_api::Update>> &updates) const final {
+    if (!is_inited_) {
+      return;
+    }
+    updates.push_back(sent_counters_.get_update_file_downloads_object());
   }
 
   void remove_file(FileId file_id, FileSourceId file_source_id, bool delete_from_cache, Promise<Unit> promise) final {
@@ -216,14 +224,12 @@ class DownloadManagerImpl final : public DownloadManager {
       return;
     }
 
-    if (limit <= 0) {
-      return promise.set_error(400, "Limit must be positive");
-    }
+    TRY_STATUS_PROMISE(promise, check_limit(limit, false));
     int64 offset_int64 = std::numeric_limits<int64>::max();
     if (!offset.empty()) {
       auto r_offset = to_integer_safe<int64>(offset);
       if (r_offset.is_error()) {
-        return promise.set_error(400, "Invalid offset");
+        return promise.set_error(400, "Invalid offset specified");
       }
       offset_int64 = r_offset.move_as_ok();
     }
@@ -292,6 +298,7 @@ class DownloadManagerImpl final : public DownloadManager {
     }
 
     bool need_update = false;
+    auto download_id = file_info.download_id;
     with_file_info(file_info, [&](FileInfo &file_info) {
       file_info.size = size;
       file_info.expected_size = expected_size;
@@ -305,6 +312,10 @@ class DownloadManagerImpl final : public DownloadManager {
         callback_->pause_file(file_info.file_id, file_info.internal_download_id);
       }
     });
+    if (files_.count(download_id) == 0) {
+      // the file has been completed and immediately removed from the list of completed downloads
+      return;
+    }
     if (is_search_inited_ && need_update) {
       callback_->update_file_changed(file_info.file_id, file_info.completed_at, file_info.is_paused, file_counters_);
     }
@@ -401,7 +412,7 @@ class DownloadManagerImpl final : public DownloadManager {
     to_save.created_at = file_info.created_at;
     to_save.completed_at = file_info.completed_at;
     to_save.file_id = file_info.file_id;
-    G()->td_db()->get_binlog_pmc()->set(pmc_key(file_info), log_event_store(to_save).as_slice().str());
+    G()->td_db()->get_binlog_pmc()->set(pmc_key(file_info), log_event_store(to_save, false).as_slice().str());
   }
 
   static void remove_from_database(const FileInfo &file_info) {
@@ -551,21 +562,22 @@ class DownloadManagerImpl final : public DownloadManager {
     LOG(INFO) << "Adding to downloads file " << file_info->file_id << " of size " << file_info->size << '/'
               << file_info->expected_size << " with downloaded_size = " << file_info->downloaded_size
               << " and is_paused = " << file_info->is_paused;
-    auto it = files_.emplace(download_id, std::move(file_info)).first;
-    bool was_completed = is_completed(*it->second);
-    register_file_info(*it->second);  // must be called before start_file, which can call update_file_download_state
-    if (is_completed(*it->second)) {
-      bool is_inserted = completed_download_ids_.insert(it->second->download_id).second;
+    // register_file_info can remove other files, which moves elements of files_ and invalidates iterators
+    auto *file_info_ptr = files_.emplace(download_id, std::move(file_info)).first->second.get();
+    bool was_completed = is_completed(*file_info_ptr);
+    register_file_info(*file_info_ptr);  // must be called before start_file, which can call update_file_download_state
+    if (is_completed(*file_info_ptr)) {
+      bool is_inserted = completed_download_ids_.insert(file_info_ptr->download_id).second;
       CHECK(is_inserted == was_completed);
     } else {
-      if (!it->second->is_paused) {
-        callback_->start_file(it->second->file_id, it->second->internal_download_id, it->second->priority,
-                              actor_shared(this, it->second->link_token));
+      if (!file_info_ptr->is_paused) {
+        callback_->start_file(file_info_ptr->file_id, file_info_ptr->internal_download_id, file_info_ptr->priority,
+                              actor_shared(this, file_info_ptr->link_token));
       }
     }
     if (is_search_inited_) {
-      callback_->update_file_added(it->second->file_id, it->second->file_source_id, it->second->created_at,
-                                   it->second->completed_at, it->second->is_paused, file_counters_);
+      callback_->update_file_added(file_info_ptr->file_id, file_info_ptr->file_source_id, file_info_ptr->created_at,
+                                   file_info_ptr->completed_at, file_info_ptr->is_paused, file_counters_);
     }
   }
 
@@ -672,7 +684,7 @@ class DownloadManagerImpl final : public DownloadManager {
       G()->td_db()->get_binlog_pmc()->erase("dlds_counter");
     } else {
       cancel_timeout();
-      G()->td_db()->get_binlog_pmc()->set("dlds_counter", log_event_store(counters_).as_slice().str());
+      G()->td_db()->get_binlog_pmc()->set("dlds_counter", log_event_store(counters_, false).as_slice().str());
     }
     sent_counters_ = counters_;
     callback_->update_counters(counters_);

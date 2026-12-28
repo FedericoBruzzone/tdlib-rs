@@ -35,8 +35,6 @@ class SavedMessagesManager final : public Actor {
  public:
   SavedMessagesManager(Td *td, ActorShared<> parent);
 
-  bool have_topic(DialogId dialog_id, SavedMessagesTopicId saved_messages_topic_id) const;
-
   SavedMessagesTopicId get_topic_id(DialogId dialog_id, int64 topic_id) const;
 
   vector<SavedMessagesTopicId> get_topic_ids(DialogId dialog_id, const vector<int64> &topic_ids) const;
@@ -284,7 +282,7 @@ class SavedMessagesManager final : public Actor {
 
   void load_topics(TopicList *topic_list, int32 limit, Promise<Unit> &&promise);
 
-  bool set_pinned_saved_messages_topics(vector<SavedMessagesTopicId> added_saved_messages_topic_ids);
+  bool set_pinned_saved_messages_topics(vector<SavedMessagesTopicId> saved_messages_topic_ids);
 
   bool set_saved_messages_topic_is_pinned(SavedMessagesTopicId saved_messages_topic_id, bool is_pinned,
                                           const char *source);
@@ -345,6 +343,11 @@ class SavedMessagesManager final : public Actor {
   Status check_monoforum_dialog_id(DialogId dialog_id) const;
 
   Result<TopicList *> get_monoforum_topic_list(DialogId dialog_id);
+
+  // returns the topic list even if the current user has no access to it anymore
+  TopicList *find_topic_list(DialogId dialog_id);
+
+  const TopicList *find_topic_list(DialogId dialog_id) const;
 
   TopicList *get_topic_list(DialogId dialog_id);
 

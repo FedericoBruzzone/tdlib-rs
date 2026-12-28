@@ -15,6 +15,7 @@
 #include "td/telegram/Global.h"
 #include "td/telegram/MessageContent.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/SavedMessagesTopicId.h"
 #include "td/telegram/StateManager.h"
 #include "td/telegram/Td.h"
@@ -205,6 +206,9 @@ class RequestWebViewQuery final : public Td::ResultHandler {
 
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Write);
     CHECK(input_peer != nullptr);
+    if (!message_topic_.is_accessible(td_)) {
+      return on_error(Status::Error(400, "Can't access the topic"));
+    }
 
     string start_parameter;
     bool from_bot_menu = false;
@@ -265,7 +269,7 @@ class ProlongWebViewQuery final : public Td::ResultHandler {
 
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Write);
     auto r_input_user = td_->user_manager_->get_input_user(bot_user_id);
-    if (input_peer == nullptr || r_input_user.is_error()) {
+    if (input_peer == nullptr || r_input_user.is_error() || !message_topic.is_accessible(td_)) {
       return;
     }
 
@@ -362,6 +366,10 @@ WebAppManager::WebAppManager(Td *td, ActorShared<> parent) : td_(td), parent_(st
 }
 
 void WebAppManager::start_up() {
+  if (td_->auth_manager_->is_bot()) {
+    return;
+  }
+
   class StateCallback final : public StateManager::Callback {
    public:
     explicit StateCallback(ActorId<WebAppManager> parent) : parent_(std::move(parent)) {
@@ -426,9 +434,7 @@ void WebAppManager::schedule_ping_web_view() {
 
 void WebAppManager::get_popular_app_bots(const string &offset, int32 limit,
                                          Promise<td_api::object_ptr<td_api::foundUsers>> &&promise) {
-  if (limit <= 0) {
-    return promise.set_error(400, "Limit must be positive");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   td_->create_handler<GetPopularAppBotsQuery>(std::move(promise))->send(offset, limit);
 }
 
@@ -436,6 +442,9 @@ void WebAppManager::get_web_app(UserId bot_user_id, const string &web_app_short_
                                 Promise<td_api::object_ptr<td_api::foundWebApp>> &&promise) {
   TRY_RESULT_PROMISE(promise, input_user, td_->user_manager_->get_input_user(bot_user_id));
   TRY_RESULT_PROMISE(promise, bot_data, td_->user_manager_->get_bot_data(bot_user_id));
+  if (web_app_short_name.empty()) {
+    return promise.set_value(nullptr);
+  }
   auto query_promise =
       PromiseCreator::lambda([actor_id = actor_id(this), bot_user_id, web_app_short_name, promise = std::move(promise)](
                                  Result<telegram_api::object_ptr<telegram_api::messages_botApp>> result) mutable {
@@ -454,7 +463,7 @@ void WebAppManager::on_get_web_app(UserId bot_user_id, string web_app_short_name
   }
   TRY_RESULT_PROMISE(promise, bot_app, std::move(result));
   if (bot_app->app_->get_id() != telegram_api::botApp::ID) {
-    CHECK(bot_app->app_->get_id() != telegram_api::botAppNotModified::ID);
+    CHECK(bot_app->app_->get_id() == telegram_api::botAppNotModified::ID);
     LOG(ERROR) << "Receive " << to_string(bot_app);
     return promise.set_error(500, "Receive invalid response");
   }

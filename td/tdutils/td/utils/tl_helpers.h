@@ -166,6 +166,13 @@ void store(const vector<T *> &vec, StorerT &storer) {
     store(*val, storer);
   }
 }
+template <class T, class StorerT, class F>
+void store(const vector<T> &vec, StorerT &storer, F &&store_value) {
+  storer.store_binary(narrow_cast<int32>(vec.size()));
+  for (auto &val : vec) {
+    store_value(val);
+  }
+}
 template <class T, class ParserT>
 void parse(vector<T> &vec, ParserT &parser) {
   uint32 size = parser.fetch_int();
@@ -176,6 +183,18 @@ void parse(vector<T> &vec, ParserT &parser) {
   vec = vector<T>(size);
   for (auto &val : vec) {
     parse(val, parser);
+  }
+}
+template <class T, class ParserT, class F>
+void parse(vector<T> &vec, ParserT &parser, F &&parse_value) {
+  uint32 size = parser.fetch_int();
+  if (parser.get_left_len() < size) {
+    parser.set_error("Wrong vector length");
+    return;
+  }
+  vec = vector<T>(size);
+  for (auto &val : vec) {
+    val = parse_value();
   }
 }
 
@@ -240,10 +259,26 @@ template <class T, class StorerT>
 std::enable_if_t<std::is_enum<T>::value> store(const T &val, StorerT &storer) {
   store(static_cast<int32>(val), storer);
 }
+namespace detail {
+template <class T, class = void>
+struct HasEnumSize : std::false_type {};
+template <class T>
+struct HasEnumSize<T, decltype(static_cast<void>(T::Size))> : std::true_type {};
+}  // namespace detail
+
 template <class T, class ParserT>
-std::enable_if_t<std::is_enum<T>::value> parse(T &val, ParserT &parser) {
+std::enable_if_t<std::is_enum<T>::value && !detail::HasEnumSize<T>::value> parse(T &val, ParserT &parser) {
   int32 result;
   parse(result, parser);
+  val = static_cast<T>(result);
+}
+template <class T, class ParserT>
+std::enable_if_t<std::is_enum<T>::value && detail::HasEnumSize<T>::value> parse(T &val, ParserT &parser) {
+  int32 result;
+  parse(result, parser);
+  if (result < 0 || result >= static_cast<int32>(T::Size)) {
+    return parser.set_error("Invalid enum value");
+  }
   val = static_cast<T>(result);
 }
 

@@ -20,6 +20,10 @@ namespace mtproto {
 
 Status DhHandshake::check_config(Slice prime_str, const BigNum &prime, int32 g_int, BigNumContext &ctx,
                                  DhCallback *callback) {
+  if (prime_str.size() != 256) {
+    return Status::Error("p has wrong length");
+  }
+
   // check that 2^2047 <= p < 2^2048
   if (prime.get_num_bits() != 2048) {
     return Status::Error("p is not 2048-bit number");
@@ -150,19 +154,25 @@ Status DhHandshake::check_config(int32 g_int, Slice prime_str, DhCallback *callb
 
 void DhHandshake::set_g_a_hash(Slice g_a_hash) {
   has_g_a_hash_ = true;
-  ok_g_a_hash_ = false;
   CHECK(!has_g_a_);
   g_a_hash_ = g_a_hash.str();
 }
 
-void DhHandshake::set_g_a(Slice g_a_str) {
-  has_g_a_ = true;
+Status DhHandshake::set_g_a(Slice g_a_str) {
   if (has_g_a_hash_) {
     string g_a_hash(32, ' ');
     sha256(g_a_str, g_a_hash);
-    ok_g_a_hash_ = g_a_hash == g_a_hash_;
+    if (g_a_hash != g_a_hash_) {
+      return Status::Error("g_a_hash mismatch");
+    }
   }
-  g_a_ = BigNum::from_binary(g_a_str);
+  auto g_a = BigNum::from_binary(g_a_str);
+  if (has_config_) {
+    TRY_STATUS(dh_check(prime_, g_a, g_b_));
+  }
+  has_g_a_ = true;
+  g_a_ = std::move(g_a);
+  return Status::OK();
 }
 
 string DhHandshake::get_g_a() const {
@@ -180,17 +190,8 @@ string DhHandshake::get_g_b_hash() const {
   return g_b_hash;
 }
 
-Status DhHandshake::run_checks(bool skip_config_check, DhCallback *callback) {
+Status DhHandshake::run_checks() {
   CHECK(has_g_a_ && has_config_);
-
-  if (has_g_a_hash_ && !ok_g_a_hash_) {
-    return Status::Error("g_a_hash mismatch");
-  }
-
-  if (!skip_config_check) {
-    TRY_STATUS(check_config(prime_str_, prime_, g_int_, ctx_, callback));
-  }
-
   return dh_check(prime_, g_a_, g_b_);
 }
 

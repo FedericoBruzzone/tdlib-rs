@@ -26,6 +26,7 @@
 #include "td/telegram/MessageSelfDestructType.h"
 #include "td/telegram/MessageSender.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/OnlineManager.h"
 #include "td/telegram/OptionManager.h"
 #include "td/telegram/PollId.hpp"
@@ -160,12 +161,13 @@ class AddPollAnswerQuery final : public Td::ResultHandler {
     CHECK(input_media.rich_message_ == nullptr);
     dialog_id_ = message_full_id.get_dialog_id();
     upload_id_ = upload_id;
+    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
+
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id_, AccessRights::Read);
     if (input_peer == nullptr) {
       return on_error(Status::Error(400, "Can't access the chat"));
     }
     auto message_id = message_full_id.get_message_id().get_server_message_id().get();
-    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
     auto input_poll_answer = option.get_input_poll_answer(std::move(input_media.media_));
     send_query(G()->net_query_creator().create(
         telegram_api::messages_addPollAnswer(std::move(input_peer), message_id, std::move(input_poll_answer)),
@@ -287,7 +289,7 @@ class StopPollQuery final : public Td::ResultHandler {
       return on_error(Status::Error(400, "Can't access the chat"));
     }
 
-    auto input_reply_markup = get_input_reply_markup(td_->user_manager_.get(), reply_markup);
+    auto input_reply_markup = get_input_reply_markup(td_, reply_markup);
     auto message_id = message_full_id.get_message_id().get_server_message_id().get();
     auto poll = telegram_api::make_object<telegram_api::poll>(
         poll_id.get(), 0, true, false, false, false, false, false, false, false, true, false,
@@ -525,7 +527,8 @@ void PollManager::save_poll(const Poll *poll, PollId poll_id) {
 
   LOG(INFO) << "Save " << poll_id << " to database";
   CHECK(poll != nullptr);
-  G()->td_db()->get_sqlite_pmc()->set(get_poll_database_key(poll_id), log_event_store(*poll).as_slice().str(), Auto());
+  G()->td_db()->get_sqlite_pmc()->set(get_poll_database_key(poll_id), log_event_store(*poll, true).as_slice().str(),
+                                      Auto());
 }
 
 void PollManager::on_load_poll_from_database(PollId poll_id, string value) {
@@ -583,10 +586,6 @@ void PollManager::on_load_poll_from_database(PollId poll_id, string value) {
     td_->web_pages_manager_->register_poll_web_pages(poll_id, get_poll_web_page_ids(poll.get()));
     polls_[poll_id] = std::move(poll);
   }
-}
-
-bool PollManager::have_poll_force(PollId poll_id) {
-  return get_poll_force(poll_id) != nullptr;
 }
 
 PollManager::Poll *PollManager::get_poll_force(PollId poll_id) {
@@ -690,7 +689,7 @@ vector<int32> PollManager::get_vote_percentage(const vector<int32> &voter_counts
     return lhs.pos < rhs.pos;  // prefer the first encountered option
   });
 
-  // dynamic programming or brute force can give perfect result, but for now we use simple gready approach
+  // dynamic programming or brute force can give perfect result, but for now we use simple greedy approach
   int32 left_percent = 100 - percent_sum;
   for (auto option : sorted_options) {
     if (option.count <= left_percent) {
@@ -798,7 +797,10 @@ td_api::object_ptr<td_api::poll> PollManager::get_poll_object(PollId poll_id, co
       poll_option->is_being_chosen_ = td::contains(chosen_options, poll_option->id_);
       if (poll_option->is_chosen_ && !poll_option->is_being_chosen_) {
         voter_count_diff = -1;
-        poll_option->voter_count_--;
+        if (poll_option->voter_count_ > 0) {
+          // the number of voters can be unknown if poll results are hidden until the poll is closed
+          poll_option->voter_count_--;
+        }
         poll_option->is_chosen_ = false;
         remove_self(poll_option->recent_voter_ids_);
       }
@@ -810,16 +812,13 @@ td_api::object_ptr<td_api::poll> PollManager::get_poll_object(PollId poll_id, co
       }
     }
   }
-  for (const auto &const_poll_option : poll_options) {
-    if (!check_utf8(const_poll_option->id_)) {
-      for (auto &poll_option : poll_options) {
-        poll_option->id_ = base64_encode(poll_option->id_);
-      }
-      break;
+  if (need_base64_poll_option_ids(poll)) {
+    for (auto &poll_option : poll_options) {
+      poll_option->id_ = base64_encode(poll_option->id_);
     }
   }
 
-  auto total_voter_count = poll->total_voter_count_ + voter_count_diff;
+  auto total_voter_count = max(poll->total_voter_count_ + voter_count_diff, 0);
   auto can_get_voters = can_get_poll_voters(poll_id, poll, initial_dialog_id, initial_date) && is_real_message_content;
   auto can_see_results = can_get_voters || is_bot;
   if (!can_see_results) {
@@ -1129,6 +1128,25 @@ bool PollManager::can_delete_poll_option(const Poll *poll, const PollOption *opt
   return false;
 }
 
+bool PollManager::need_base64_poll_option_ids(const Poll *poll) {
+  for (const auto &poll_option : poll->options_) {
+    if (!check_utf8(poll_option.get_data())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const PollOption *PollManager::get_poll_option(const Poll *poll, const string &option_id) {
+  bool need_base64 = need_base64_poll_option_ids(poll);
+  for (const auto &poll_option : poll->options_) {
+    if ((need_base64 ? base64_encode(poll_option.get_data()) : poll_option.get_data()) == option_id) {
+      return &poll_option;
+    }
+  }
+  return nullptr;
+}
+
 void PollManager::get_poll_option_properties(PollId poll_id, const string &option_id, DialogId dialog_id,
                                              MessageId message_id, bool can_be_replied,
                                              bool can_be_replied_in_another_chat, bool can_get_link, bool is_forward,
@@ -1136,12 +1154,7 @@ void PollManager::get_poll_option_properties(PollId poll_id, const string &optio
                                              Promise<td_api::object_ptr<td_api::pollOptionProperties>> &&promise) {
   const auto *poll = get_poll(poll_id);
   CHECK(poll != nullptr);
-  const PollOption *option = nullptr;
-  for (const auto &poll_option : poll->options_) {
-    if (poll_option.get_data() == option_id) {
-      option = &poll_option;
-    }
-  }
+  const PollOption *option = get_poll_option(poll, option_id);
   if (option == nullptr) {
     if (option_id.empty()) {
       return promise.set_value(td_api::make_object<td_api::pollOptionProperties>(false, false, false, false));
@@ -1217,8 +1230,12 @@ void PollManager::cancel_add_poll_option(MessageContentUploadId upload_id, Statu
 }
 
 void PollManager::delete_poll_option(MessageFullId message_full_id, const string &option_id, Promise<Unit> &&promise) {
-  TRY_STATUS_PROMISE(promise, td_->messages_manager_->get_message_poll_id(message_full_id, false));
-  td_->create_handler<DeletePollAnswerQuery>(std::move(promise))->send(message_full_id, option_id);
+  TRY_RESULT_PROMISE(promise, poll_id, td_->messages_manager_->get_message_poll_id(message_full_id, false));
+  const auto *poll = get_poll(poll_id);
+  CHECK(poll != nullptr);
+  const PollOption *option = get_poll_option(poll, option_id);
+  td_->create_handler<DeletePollAnswerQuery>(std::move(promise))
+      ->send(message_full_id, option != nullptr ? option->get_data() : option_id);
 }
 
 void PollManager::set_poll_answer(MessageFullId message_full_id, vector<int32> &&option_ids, Promise<Unit> &&promise) {
@@ -1338,16 +1355,15 @@ void PollManager::do_set_poll_answer(PollId poll_id, MessageFullId message_full_
     }
   }
 
+  // the old promises must be set after pending_answer is used, because they can change pending_answers_
+  vector<Promise<Unit>> old_promises;
   if (!pending_answer.promises_.empty()) {
     CHECK(!pending_answer.query_ref_.empty());
     cancel_query(pending_answer.query_ref_);
     pending_answer.query_ref_ = NetQueryRef();
 
-    auto promises = std::move(pending_answer.promises_);
+    old_promises = std::move(pending_answer.promises_);
     pending_answer.promises_.clear();
-    for (auto &old_promise : promises) {
-      old_promise.set_value(Unit());
-    }
   }
 
   vector<BufferSlice> sent_options;
@@ -1371,6 +1387,8 @@ void PollManager::do_set_poll_answer(PollId poll_id, MessageFullId message_full_
       });
   td_->create_handler<SendVoteQuery>(std::move(query_promise))
       ->send(message_full_id, std::move(sent_options), poll_id, generation, &pending_answer.query_ref_);
+
+  set_promises(old_promises);
 }
 
 void PollManager::on_set_poll_answer(PollId poll_id, uint64 generation,
@@ -1543,12 +1561,7 @@ void PollManager::get_poll_voters(MessageFullId message_full_id, int32 option_id
   if (offset < 0) {
     return promise.set_error(400, "Invalid offset specified");
   }
-  if (limit <= 0) {
-    return promise.set_error(400, "Parameter limit must be positive");
-  }
-  if (limit > MAX_GET_POLL_VOTERS) {
-    limit = MAX_GET_POLL_VOTERS;
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false, MAX_GET_POLL_VOTERS, true));
 
   auto poll = get_poll(poll_id);
   if ((!poll->subscribers_only_ && !can_get_poll_voters(poll_id, poll, DialogId(), 0)) || poll->is_anonymous_ ||
@@ -2186,10 +2199,11 @@ PollId PollManager::on_get_poll(PollId poll_id, tl_object_ptr<telegram_api::poll
       }
       auto it = poll_voters_.find(poll_id);
       if (it != poll_voters_.end()) {
-        for (auto &voters : it->second) {
+        auto poll_voters = std::move(it->second);
+        poll_voters_.erase(it);
+        for (auto &voters : poll_voters) {
           fail_promises(voters.pending_queries_, Status::Error(500, "The poll was changed"));
         }
-        poll_voters_.erase(it);
       }
       td_->web_pages_manager_->register_poll_web_pages(poll_id, get_poll_web_page_ids(poll));
       is_changed = true;
@@ -2416,15 +2430,15 @@ PollId PollManager::on_get_poll(PollId poll_id, tl_object_ptr<telegram_api::poll
     if (!poll->is_creator_) {
       LOG(ERROR) << "Have unread votes for a non-created " << poll_id;
     } else {
-      bool has_penqing_query = false;
+      bool has_pending_query = false;
       if (server_poll_messages_.count(poll_id) > 0) {
         server_poll_messages_[poll_id].foreach([&](const MessageFullId &message_full_id) {
           if (td_->message_query_manager_->has_message_pending_read_poll_votes(message_full_id)) {
-            has_penqing_query = true;
+            has_pending_query = true;
           }
         });
       }
-      if (!has_penqing_query) {
+      if (!has_pending_query) {
         poll->has_unread_votes_ = poll_results->has_unread_votes_;
         need_save_to_database = true;
         notify_on_poll_has_unread_votes_update(poll_id, poll->has_unread_votes_);

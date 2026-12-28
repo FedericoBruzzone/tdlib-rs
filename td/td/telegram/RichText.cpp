@@ -451,7 +451,7 @@ Result<RichText> RichText::get_rich_text(const Td *td, td_api::object_ptr<td_api
       break;
     }
     case td_api::richTextIcon::ID:
-      return Status::Error(400, "Block is not allowed");
+      return Status::Error(400, "Rich text icon is not allowed");
     case td_api::richTextMathematicalExpression::ID: {
       auto text = td_api::move_object_as<td_api::richTextMathematicalExpression>(rich_text);
       if (!clean_input_string(text->expression_)) {
@@ -535,7 +535,7 @@ Result<RichText> RichText::get_rich_text(const Td *td, td_api::object_ptr<td_api
       break;
     }
     case td_api::richTextDiff::ID:
-      return Status::Error(400, "Block is not allowed");
+      return Status::Error(400, "Rich text diff is not allowed");
     default:
       UNREACHABLE();
       break;
@@ -554,6 +554,22 @@ RichText RichText::create_math(string source) {
   result.type_ = Type::Math;
   result.content_ = std::move(source);
   return result;
+}
+
+bool RichText::has_valid_text_count() const {
+  switch (type_) {
+    case Type::Plain:
+    case Type::Icon:
+    case Type::Math:
+    case Type::CustomEmoji:
+      return texts_.empty();
+    case Type::Concatenation:
+      return true;
+    case Type::Diff:
+      return texts_.size() == 2u;
+    default:
+      return texts_.size() == 1u;
+  }
 }
 
 bool RichText::empty() const {
@@ -823,6 +839,13 @@ bool RichText::is_hashtag() const {
   return type_ == Type::Hashtag;
 }
 
+const string *RichText::get_login_button_url(int64 button_id) const {
+  if (button_ == nullptr) {
+    return nullptr;
+  }
+  return button_->get_login_url(button_id);
+}
+
 RichText RichText::clone(CloneWebPageBlockContext &context, bool skip_texts) const {
   RichText result;
   result.type_ = type_;
@@ -932,7 +955,7 @@ telegram_api::object_ptr<telegram_api::RichText> RichText::get_input_rich_text(
     case Type::Button: {
       auto style = button_style_.get_input_rich_button_style();
       CHECK(button_ != nullptr);
-      auto input_button = button_->get_input_keyboard_inline_button(context.td_->user_manager_.get());
+      auto input_button = button_->get_input_keyboard_inline_button(context.td_);
       return telegram_api::make_object<telegram_api::textButton>(0, texts_[0].get_input_rich_text(context),
                                                                  std::move(input_button->type_), std::move(style));
     }
@@ -1073,7 +1096,7 @@ td_api::object_ptr<td_api::RichText> RichText::get_rich_text_object(GetWebPageBl
                                                        texts_[1].get_rich_text_object(context));
     case Type::Button: {
       CHECK(button_ != nullptr);
-      auto button_object = button_->get_inline_keyboard_button_object(context->td_->user_manager_.get());
+      auto button_object = button_->get_inline_keyboard_button_object(context->td_);
       return td_api::make_object<td_api::richTextButton>(td_api::make_object<td_api::inlineButton>(
           texts_[0].get_rich_text_object(context), button_style_.get_button_style_object(),
           std::move(button_object->type_)));

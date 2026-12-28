@@ -65,6 +65,7 @@
 #include "td/telegram/net/ProxyChecker.h"
 #include "td/telegram/net/TempAuthKeyWatchdog.h"
 #include "td/telegram/net/WebProxyManager.h"
+#include "td/telegram/NewsFeedManager.h"
 #include "td/telegram/NotificationManager.h"
 #include "td/telegram/NotificationSettingsManager.h"
 #include "td/telegram/OnlineManager.h"
@@ -84,6 +85,7 @@
 #include "td/telegram/SavedMessagesManager.h"
 #include "td/telegram/SecretChatsManager.h"
 #include "td/telegram/SecureManager.h"
+#include "td/telegram/SimBindingManager.h"
 #include "td/telegram/SponsoredMessageManager.h"
 #include "td/telegram/StarGiftManager.h"
 #include "td/telegram/StarManager.h"
@@ -112,6 +114,7 @@
 #include "td/telegram/WebBrowserManager.h"
 #include "td/telegram/WebPagesManager.h"
 #include "td/telegram/WelcomeMessageManager.h"
+#include "td/telegram/WidgetManager.h"
 
 #include "td/db/binlog/BinlogEvent.h"
 
@@ -120,6 +123,7 @@
 #include "td/utils/misc.h"
 #include "td/utils/port/uname.h"
 #include "td/utils/Timer.h"
+#include "td/utils/utf8.h"
 
 namespace td {
 
@@ -234,6 +238,7 @@ bool Td::is_preauthentication_request(int32 id) {
     case td_api::resetNetworkStatistics::ID:
     case td_api::setApplicationVerificationToken::ID:
     case td_api::getCountries::ID:
+    case td_api::getCountry::ID:
     case td_api::getCountryCode::ID:
     case td_api::getPhoneNumberInfo::ID:
     case td_api::getDeepLinkInfo::ID:
@@ -555,6 +560,7 @@ void Td::dec_actor_refcnt() {
       reset_manager(message_import_manager_, "MessageImportManager");
       reset_manager(message_query_manager_, "MessageQueryManager");
       reset_manager(messages_manager_, "MessagesManager");
+      reset_manager(news_feed_manager_, "NewsFeedManager");
       reset_manager(notification_manager_, "NotificationManager");
       reset_manager(notification_settings_manager_, "NotificationSettingsManager");
       reset_manager(online_manager_, "OnlineManager");
@@ -567,6 +573,7 @@ void Td::dec_actor_refcnt() {
       reset_manager(reaction_manager_, "ReactionManager");
       reset_manager(referral_program_manager_, "ReferralProgramManager");
       reset_manager(saved_messages_manager_, "SavedMessagesManager");
+      reset_manager(sim_binding_manager_, "SimBindingManager");
       reset_manager(sponsored_message_manager_, "SponsoredMessageManager");
       reset_manager(star_gift_manager_, "StarGiftManager");
       reset_manager(star_manager_, "StarManager");
@@ -590,6 +597,7 @@ void Td::dec_actor_refcnt() {
       reset_manager(web_browser_manager_, "WebBrowserManager");
       reset_manager(web_pages_manager_, "WebPagesManager");
       reset_manager(welcome_message_manager_, "WelcomeMessageManager");
+      reset_manager(widget_manager_, "WidgetManager");
 
       G()->set_option_manager(nullptr);
       option_manager_.reset();
@@ -665,7 +673,6 @@ void Td::clear() {
     }
   }
 
-  G()->net_query_creator().stop_check();
   result_handlers_.clear();
   LOG(DEBUG) << "Handlers were cleared" << timer;
   G()->net_query_dispatcher().stop();
@@ -705,6 +712,7 @@ void Td::clear() {
   reset_actor(ActorOwn<Actor>(std::move(account_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(animations_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(attach_menu_manager_actor_)));
+  reset_actor(ActorOwn<Actor>(std::move(audios_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(auth_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(autosave_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(background_manager_actor_)));
@@ -738,6 +746,7 @@ void Td::clear() {
   reset_actor(ActorOwn<Actor>(std::move(message_import_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(message_query_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(messages_manager_actor_)));
+  reset_actor(ActorOwn<Actor>(std::move(news_feed_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(notification_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(notification_settings_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(online_manager_actor_)));
@@ -750,6 +759,7 @@ void Td::clear() {
   reset_actor(ActorOwn<Actor>(std::move(reaction_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(referral_program_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(saved_messages_manager_actor_)));
+  reset_actor(ActorOwn<Actor>(std::move(sim_binding_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(sponsored_message_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(star_gift_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(star_manager_actor_)));
@@ -772,6 +782,7 @@ void Td::clear() {
   reset_actor(ActorOwn<Actor>(std::move(web_browser_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(web_pages_manager_actor_)));
   reset_actor(ActorOwn<Actor>(std::move(welcome_message_manager_actor_)));
+  reset_actor(ActorOwn<Actor>(std::move(widget_manager_actor_)));
   LOG(DEBUG) << "All actors were cleared" << timer;
 }
 
@@ -809,6 +820,8 @@ void Td::close_impl(bool destroy_flag) {
   close_flag_ = 1;
   G()->set_close_flag();
   send_closure(auth_manager_actor_, &AuthManager::on_closing, destroy_flag);
+  send_closure(call_manager_actor_, &CallManager::on_closing);
+  group_call_manager_->on_closing();
   updates_manager_->timeout_expired();  // save PTS and QTS
 
   // wait till all request_actors will stop
@@ -1037,6 +1050,9 @@ void Td::process_binlog_events(TdDb::OpenedDatabase &&events) {
   send_closure_later(messages_manager_actor_, &MessagesManager::on_binlog_events,
                      std::move(events.to_messages_manager));
 
+  send_closure_later(news_feed_manager_actor_, &NewsFeedManager::on_binlog_events,
+                     std::move(events.to_news_feed_manager));
+
   send_closure_later(story_manager_actor_, &StoryManager::on_binlog_events, std::move(events.to_story_manager));
 
   send_closure_later(notification_manager_actor_, &NotificationManager::on_binlog_events,
@@ -1158,7 +1174,6 @@ void Td::init_file_manager() {
 
 void Td::init_non_actor_managers() {
   VLOG(td_init) << "Create Managers";
-  audios_manager_ = make_unique<AudiosManager>(this);
   callback_queries_manager_ = make_unique<CallbackQueriesManager>(this);
   documents_manager_ = make_unique<DocumentsManager>(this);
   videos_manager_ = make_unique<VideosManager>(this);
@@ -1174,6 +1189,9 @@ void Td::init_managers() {
   attach_menu_manager_ = make_unique<AttachMenuManager>(this, create_reference());
   attach_menu_manager_actor_ = register_actor("AttachMenuManager", attach_menu_manager_.get());
   G()->set_attach_menu_manager(attach_menu_manager_actor_.get());
+  audios_manager_ = make_unique<AudiosManager>(this, create_reference());
+  audios_manager_actor_ = register_actor("AudiosManager", audios_manager_.get());
+  G()->set_audios_manager(audios_manager_actor_.get());
   autosave_manager_ = make_unique<AutosaveManager>(this, create_reference());
   autosave_manager_actor_ = register_actor("AutosaveManager", autosave_manager_.get());
   G()->set_autosave_manager(autosave_manager_actor_.get());
@@ -1259,6 +1277,9 @@ void Td::init_managers() {
   messages_manager_ = make_unique<MessagesManager>(this, create_reference());
   messages_manager_actor_ = register_actor("MessagesManager", messages_manager_.get());
   G()->set_messages_manager(messages_manager_actor_.get());
+  news_feed_manager_ = make_unique<NewsFeedManager>(this, create_reference());
+  news_feed_manager_actor_ = register_actor("NewsFeedManager", news_feed_manager_.get());
+  G()->set_news_feed_manager(news_feed_manager_actor_.get());
   notification_manager_ = make_unique<NotificationManager>(this, create_reference());
   notification_manager_actor_ = register_actor("NotificationManager", notification_manager_.get());
   G()->set_notification_manager(notification_manager_actor_.get());
@@ -1291,6 +1312,9 @@ void Td::init_managers() {
   saved_messages_manager_ = make_unique<SavedMessagesManager>(this, create_reference());
   saved_messages_manager_actor_ = register_actor("SavedMessagesManager", saved_messages_manager_.get());
   G()->set_saved_messages_manager(saved_messages_manager_actor_.get());
+  sim_binding_manager_ = make_unique<SimBindingManager>(this, create_reference());
+  sim_binding_manager_actor_ = register_actor("SimBindingManager", sim_binding_manager_.get());
+  G()->set_sim_binding_manager(sim_binding_manager_actor_.get());
   sponsored_message_manager_ = make_unique<SponsoredMessageManager>(this, create_reference());
   sponsored_message_manager_actor_ = register_actor("SponsoredMessageManager", sponsored_message_manager_.get());
   G()->set_sponsored_message_manager(sponsored_message_manager_actor_.get());
@@ -1352,6 +1376,9 @@ void Td::init_managers() {
   welcome_message_manager_ = make_unique<WelcomeMessageManager>(this, create_reference());
   welcome_message_manager_actor_ = register_actor("WelcomeMessageManager", welcome_message_manager_.get());
   G()->set_welcome_message_manager(welcome_message_manager_actor_.get());
+  widget_manager_ = make_unique<WidgetManager>(this, create_reference());
+  widget_manager_actor_ = register_actor("WidgetManager", widget_manager_.get());
+  G()->set_widget_manager(widget_manager_actor_.get());
 }
 
 void Td::init_pure_actor_managers(const Parameters &parameters) {
@@ -1402,15 +1429,6 @@ void Td::send_update(tl_object_ptr<td_api::Update> &&object) {
       break;
     case td_api::updateDefaultReactionType::ID / 2:
       LOG(ERROR) << "Sending update: " << oneline(to_string(object));
-      break;
-    case td_api::updateWebProxyCarrierOpened::ID:
-      // the carrier URL contains the proxy capability, and the data is relay traffic
-      VLOG(td_requests) << "Sending update: updateWebProxyCarrierOpened "
-                        << static_cast<const td_api::updateWebProxyCarrierOpened *>(object.get())->carrier_->id_;
-      break;
-    case td_api::updateWebProxyCarrierData::ID:
-      VLOG(td_requests) << "Sending update: updateWebProxyCarrierData "
-                        << static_cast<const td_api::updateWebProxyCarrierData *>(object.get())->carrier_id_;
       break;
     default:
       VLOG(td_requests) << "Sending update: " << to_string(object);
@@ -1463,6 +1481,9 @@ Result<std::pair<Td::Parameters, TdDb::Parameters>> Td::get_parameters(
       !clean_input_string(parameters->application_version_)) {
     VLOG(td_init) << "Wrong string encoding";
     return Status::Error(400, "Strings must be encoded in UTF-8");
+  }
+  if (!check_utf8(parameters->database_directory_) || !check_utf8(parameters->files_directory_)) {
+    return Status::Error(400, "Database and files directories must be encoded in UTF-8");
   }
 
   if (parameters->api_id_ <= 0) {

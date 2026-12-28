@@ -139,6 +139,8 @@ class GroupCallManager final : public Actor {
   void toggle_group_call_are_messages_enabled(GroupCallId group_call_id, bool are_messages_enabled,
                                               Promise<Unit> &&promise);
 
+  Status check_group_call_paid_message_star_count(int64 paid_message_star_count) const;
+
   void set_group_call_paid_message_star_count(GroupCallId group_call_id, int64 paid_message_star_count,
                                               Promise<Unit> &&promise);
 
@@ -198,6 +200,8 @@ class GroupCallManager final : public Actor {
   void load_group_call_participants(GroupCallId group_call_id, int32 limit, Promise<Unit> &&promise);
 
   void leave_group_call(GroupCallId group_call_id, Promise<Unit> &&promise);
+
+  void on_closing();
 
   void discard_group_call(GroupCallId group_call_id, Promise<Unit> &&promise);
 
@@ -304,7 +308,7 @@ class GroupCallManager final : public Actor {
 
   static void on_poll_group_call_stars_timeout_callback(void *group_call_manager_ptr, int64 group_call_id_int);
 
-  void on_poll_group_call_stars_timeout(GroupCallId call_id);
+  void on_poll_group_call_stars_timeout(GroupCallId group_call_id);
 
   GroupCallId get_next_group_call_id(InputGroupCallId input_group_call_id);
 
@@ -392,7 +396,7 @@ class GroupCallManager final : public Actor {
   void on_create_group_call(int32 random_id, Result<telegram_api::object_ptr<telegram_api::Updates>> &&r_updates,
                             Promise<td_api::object_ptr<td_api::groupCallInfo>> &&promise);
 
-  void on_get_group_call_join_payload(InputGroupCallId input_group_call_id, string &&payload);
+  void on_get_group_call_join_payload(InputGroupCallId input_group_call_id, Result<string> &&r_payload);
 
   void on_create_group_call_finished(InputGroupCallId input_group_call_id, bool is_join,
                                      Promise<td_api::object_ptr<td_api::groupCallInfo>> &&promise);
@@ -408,7 +412,7 @@ class GroupCallManager final : public Actor {
 
   void process_my_group_call_participant(InputGroupCallId input_group_call_id, GroupCallParticipant &&participant);
 
-  void process_group_call_participants(InputGroupCallId group_call_id,
+  void process_group_call_participants(InputGroupCallId input_group_call_id,
                                        vector<tl_object_ptr<telegram_api::groupCallParticipant>> &&participants,
                                        int32 version, const string &offset, bool is_load, bool is_sync);
 
@@ -422,7 +426,7 @@ class GroupCallManager final : public Actor {
                                             GroupCallParticipants *participants, const char *source);
 
   // returns participant_count_diff and video_participant_count_diff
-  std::pair<int32, int32> process_group_call_participant(InputGroupCallId group_call_id,
+  std::pair<int32, int32> process_group_call_participant(InputGroupCallId input_group_call_id,
                                                          GroupCallParticipant &&participant);
 
   void on_add_group_call_participant(InputGroupCallId input_group_call_id, DialogId participant_dialog_id);
@@ -643,7 +647,7 @@ class GroupCallManager final : public Actor {
     int32 audio_source_ = 0;
   };
   FlatHashMap<int32, BeingCreatedCall> being_created_group_calls_;
-  FlatHashMap<InputGroupCallId, string, InputGroupCallIdHash> group_call_join_payloads_;
+  FlatHashMap<InputGroupCallId, Result<string>, InputGroupCallIdHash> group_call_join_payloads_;
 
   struct BeingJoinedCallBlocks {
     bool is_inited_[2];
@@ -667,7 +671,7 @@ class GroupCallManager final : public Actor {
   FlatHashMap<InputGroupCallId, unique_ptr<PendingJoinRequest>, InputGroupCallIdHash> pending_join_requests_;
   FlatHashMap<InputGroupCallId, unique_ptr<PendingJoinPresentationRequest>, InputGroupCallIdHash>
       pending_join_presentation_requests_;
-  uint64 join_group_request_generation_ = 0;
+  uint64 join_group_request_generation_ = 1;
 
   FlatHashMap<InputGroupCallId, vector<Promise<td_api::object_ptr<td_api::liveStoryDonors>>>, InputGroupCallIdHash>
       get_stars_queries_;
@@ -675,8 +679,6 @@ class GroupCallManager final : public Actor {
   FlatHashMap<MessageFullId, int64, MessageFullIdHash> group_call_messages_;
   FlatHashMap<int64, MessageFullId> group_call_message_full_ids_;
   int64 current_call_id_ = 0;
-
-  FlatHashMap<DialogId, InputGroupCallId, DialogIdHash> dialog_live_stories_;
 
   uint64 toggle_recording_generation_ = 0;
 

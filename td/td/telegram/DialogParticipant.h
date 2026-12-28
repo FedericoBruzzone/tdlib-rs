@@ -61,13 +61,11 @@ class AdministratorRights {
   AdministratorRights() : flags_(0) {
   }
 
-  AdministratorRights(const telegram_api::object_ptr<telegram_api::chatAdminRights> &admin_rights,
-                      ChannelType channel_type);
+  AdministratorRights(const telegram_api::object_ptr<telegram_api::chatAdminRights> &rights, ChannelType channel_type);
 
-  AdministratorRights(const td_api::object_ptr<td_api::chatAdministratorRights> &administrator_rights,
-                      ChannelType channel_type);
+  AdministratorRights(const td_api::object_ptr<td_api::chatAdministratorRights> &rights, ChannelType channel_type);
 
-  explicit AdministratorRights(const td_api::object_ptr<td_api::communityAdministratorRights> &administrator_rights);
+  explicit AdministratorRights(const td_api::object_ptr<td_api::communityAdministratorRights> &rights);
 
   AdministratorRights(bool is_anonymous, bool can_manage_dialog, bool can_change_info, bool can_post_messages,
                       bool can_edit_messages, bool can_delete_messages, bool can_invite_users,
@@ -519,6 +517,10 @@ class DialogParticipantStatus {
 
   bool can_manage_ranks() const {
     return get_administrator_rights().can_manage_ranks();
+  }
+
+  bool can_manage_linked_peers_as_administrator() const {
+    return get_administrator_rights().can_manage_linked_peers();
   }
 
   bool can_manage_linked_peers() const {

@@ -977,7 +977,8 @@ string ThemeManager::get_profile_accent_colors_database_key() {
 }
 
 void ThemeManager::save_chat_themes() {
-  G()->td_db()->get_binlog_pmc()->set(get_chat_themes_database_key(), log_event_store(chat_themes_).as_slice().str());
+  G()->td_db()->get_binlog_pmc()->set(get_chat_themes_database_key(),
+                                      log_event_store(chat_themes_, false).as_slice().str());
 }
 
 string ThemeManager::get_share_theme_backdrops_database_key() {
@@ -986,17 +987,17 @@ string ThemeManager::get_share_theme_backdrops_database_key() {
 
 void ThemeManager::save_share_theme_backdrops() {
   G()->td_db()->get_binlog_pmc()->set(get_share_theme_backdrops_database_key(),
-                                      log_event_store(share_theme_backdrops_).as_slice().str());
+                                      log_event_store(share_theme_backdrops_, false).as_slice().str());
 }
 
 void ThemeManager::save_accent_colors() {
   G()->td_db()->get_binlog_pmc()->set(get_accent_colors_database_key(),
-                                      log_event_store(accent_colors_).as_slice().str());
+                                      log_event_store(accent_colors_, false).as_slice().str());
 }
 
 void ThemeManager::save_profile_accent_colors() {
   G()->td_db()->get_binlog_pmc()->set(get_profile_accent_colors_database_key(),
-                                      log_event_store(profile_accent_colors_).as_slice().str());
+                                      log_event_store(profile_accent_colors_, false).as_slice().str());
 }
 
 void ThemeManager::send_update_chat_themes() const {
@@ -1238,6 +1239,7 @@ void ThemeManager::on_get_profile_accent_colors(
 
 void ThemeManager::get_unique_gift_chat_themes(const string &offset, int32 limit,
                                                Promise<td_api::object_ptr<td_api::giftChatThemes>> &&promise) {
+  TRY_STATUS_PROMISE(promise, check_limit(limit, false));
   td_->create_handler<GetUniqueGiftChatThemesQuery>(std::move(promise))->send(offset, limit);
 }
 
@@ -1306,10 +1308,16 @@ void ThemeManager::on_get_share_theme_backdrops(
 void ThemeManager::set_profile_share_theme(DialogId dialog_id,
                                            td_api::object_ptr<td_api::InputProfileShareTheme> &&theme,
                                            Promise<Unit> &&promise) {
-  TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Write,
+  TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
                                                                         "set_profile_share_theme"));
-  if (dialog_id != td_->dialog_manager_->get_my_dialog_id() && dialog_id.get_type() != DialogType::Channel) {
-    return promise.set_error(400, "Can't change theme of the chat");
+  if (dialog_id != td_->dialog_manager_->get_my_dialog_id()) {
+    if (dialog_id.get_type() != DialogType::Channel) {
+      return promise.set_error(400, "Can't change theme of the chat");
+    }
+    if (!td_->chat_manager_->get_channel_permissions(dialog_id.get_channel_id())
+             .can_change_info_and_settings_as_administrator()) {
+      return promise.set_error(400, "Not enough rights to change theme of the chat");
+    }
   }
   TRY_RESULT_PROMISE(promise, input_theme, get_input_share_theme(td_, std::move(theme)));
   td_->create_handler<SetShareThemeQuery>(std::move(promise))->send(dialog_id, std::move(input_theme));

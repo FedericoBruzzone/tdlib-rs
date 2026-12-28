@@ -6,20 +6,132 @@
 //
 #include "td/telegram/TranscriptionManager.h"
 
+#include "td/telegram/AccessRights.h"
 #include "td/telegram/AuthManager.h"
 #include "td/telegram/DialogId.h"
+#include "td/telegram/DialogManager.h"
+#include "td/telegram/Document.h"
+#include "td/telegram/DocumentsManager.h"
+#include "td/telegram/FileReferenceManager.h"
+#include "td/telegram/files/FileManager.h"
+#include "td/telegram/files/FileType.h"
 #include "td/telegram/Global.h"
 #include "td/telegram/logevent/LogEvent.h"
 #include "td/telegram/MessagesManager.h"
+#include "td/telegram/PhotoFormat.h"
 #include "td/telegram/Td.h"
 #include "td/telegram/TdDb.h"
 #include "td/telegram/VideoNotesManager.h"
 #include "td/telegram/VoiceNotesManager.h"
 
+#include "td/utils/algorithm.h"
+#include "td/utils/buffer.h"
 #include "td/utils/logging.h"
 #include "td/utils/tl_helpers.h"
 
+#include <memory>
+
 namespace td {
+
+class GetTranscriptionLangsQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::speechRecognitionLanguages>> promise_;
+  DialogId dialog_id_;
+
+ public:
+  explicit GetTranscriptionLangsQuery(Promise<td_api::object_ptr<td_api::speechRecognitionLanguages>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(DialogId dialog_id) {
+    dialog_id_ = dialog_id;
+    telegram_api::object_ptr<telegram_api::InputPeer> input_peer;
+    if (dialog_id != DialogId()) {
+      input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
+      CHECK(input_peer != nullptr);
+    }
+    send_query(G()->net_query_creator().create(telegram_api::messages_getTranscriptionLangs(0, std::move(input_peer))));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_getTranscriptionLangs>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto language_codes = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for GetTranscriptionLangsQuery: " << language_codes;
+    td::remove_if(language_codes, [](const string &language_code) { return language_code.empty(); });
+    promise_.set_value(td_api::make_object<td_api::speechRecognitionLanguages>(std::move(language_codes)));
+  }
+
+  void on_error(Status status) final {
+    if (dialog_id_ != DialogId()) {
+      td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "GetTranscriptionLangsQuery");
+    }
+    promise_.set_error(std::move(status));
+  }
+};
+
+class GetTranscriptionModelsQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::speechRecognitionModels>> promise_;
+  int32 version_ = 0;
+
+ public:
+  explicit GetTranscriptionModelsQuery(Promise<td_api::object_ptr<td_api::speechRecognitionModels>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(int32 version) {
+    version_ = version;
+    send_query(G()->net_query_creator().create(telegram_api::messages_getTranscriptionModels(version)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_getTranscriptionModels>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto models = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for GetTranscriptionModelsQuery: " << to_string(models);
+    promise_.set_value(td_->transcription_manager_->get_speech_recognition_models_object(version_, std::move(models)));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
+class TranscribeAudioFileQuery final : public Td::ResultHandler {
+  Promise<telegram_api::object_ptr<telegram_api::messages_transcribedAudio>> promise_;
+
+ public:
+  explicit TranscribeAudioFileQuery(
+      Promise<telegram_api::object_ptr<telegram_api::messages_transcribedAudio>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(telegram_api::object_ptr<telegram_api::InputFile> &&input_file) {
+    auto query = G()->net_query_creator().create(telegram_api::messages_transcribeAudioFile(std::move(input_file)));
+    query->total_timeout_limit_ = 8;
+    send_query(std::move(query));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_transcribeAudioFile>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto result = result_ptr.move_as_ok();
+    LOG(INFO) << "Receive result for TranscribeAudioFileQuery: " << to_string(result);
+    promise_.set_value(std::move(result));
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
 
 void TranscriptionManager::TrialParameters::update_left_tries() {
   if (next_reset_date_ <= G()->unix_time()) {
@@ -143,7 +255,7 @@ void TranscriptionManager::load_trial_parameters() {
 
 void TranscriptionManager::save_trial_parameters() {
   G()->td_db()->get_binlog_pmc()->set(get_trial_parameters_database_key(),
-                                      log_event_store(trial_parameters_).as_slice().str());
+                                      log_event_store(trial_parameters_, false).as_slice().str());
 }
 
 void TranscriptionManager::on_update_trial_parameters(int32 weekly_number, int32 duration_max, int32 cooldown_until) {
@@ -287,14 +399,9 @@ void TranscriptionManager::on_transcribed_audio(
     return;
   }
   if (r_audio.is_error()) {
-    auto retry_after = Global::get_retry_after(r_audio.error());
-    on_transcribed_audio_update(file_info, true, r_audio.move_as_error());
-    if (retry_after > 0 && trial_parameters_.left_tries_ > 0) {
-      TrialParameters new_trial_parameters = trial_parameters_;
-      new_trial_parameters.next_reset_date_ = G()->unix_time() + retry_after;
-      new_trial_parameters.left_tries_ = 0;
-      set_trial_parameters(new_trial_parameters);
-    }
+    auto error = r_audio.move_as_error();
+    on_transcribed_audio_update(file_info, true, error.clone());
+    on_transcription_error(error);
     return;
   }
   auto audio = r_audio.move_as_ok();
@@ -307,6 +414,20 @@ void TranscriptionManager::on_transcribed_audio(
   update->pending_ = audio->pending_;
   on_transcribed_audio_update(file_info, true, std::move(update));
 
+  on_transcription_trial_parameters(audio.get());
+}
+
+void TranscriptionManager::on_transcription_error(const Status &error) {
+  auto retry_after = Global::get_retry_after(error);
+  if (retry_after > 0 && trial_parameters_.left_tries_ > 0) {
+    TrialParameters new_trial_parameters = trial_parameters_;
+    new_trial_parameters.next_reset_date_ = G()->unix_time() + retry_after;
+    new_trial_parameters.left_tries_ = 0;
+    set_trial_parameters(new_trial_parameters);
+  }
+}
+
+void TranscriptionManager::on_transcription_trial_parameters(const telegram_api::messages_transcribedAudio *audio) {
   if ((audio->flags_ & telegram_api::messages_transcribedAudio::TRIAL_REMAINS_NUM_MASK) != 0) {
     TrialParameters new_trial_parameters = trial_parameters_;
     new_trial_parameters.next_reset_date_ = max(0, audio->trial_remains_until_date_);
@@ -389,6 +510,238 @@ void TranscriptionManager::rate_speech_recognition(MessageFullId message_full_id
   transcription_info->rate_speech_recognition(td_, message_full_id, is_good, std::move(promise));
 }
 
+void TranscriptionManager::recognize_speech_in_file(td_api::object_ptr<td_api::InputFile> &&audio_file,
+                                                    int64 recognition_id,
+                                                    Promise<td_api::object_ptr<td_api::text>> &&promise) {
+  TRY_RESULT_PROMISE(
+      promise, file_id,
+      td_->file_manager_->get_input_file_id(FileType::SpeechRecognitionAudio, audio_file, DialogId(), false, false));
+  FileUploadId file_upload_id(file_id, FileManager::get_internal_upload_id());
+  auto &transcription = audio_file_transcriptions_[file_upload_id];
+  CHECK(!transcription.promise_);
+  transcription.recognition_id_ = recognition_id;
+  transcription.promise_ = std::move(promise);
+
+  FileView file_view = td_->file_manager_->get_file_view(file_id);
+  if (file_view.is_encrypted()) {
+    return finish_audio_file_transcription(file_upload_id, Status::Error(400, "Can't use encrypted file"));
+  }
+  if (!file_view.has_full_local_location() && !file_view.has_generate_location()) {
+    return finish_audio_file_transcription(file_upload_id,
+                                           Status::Error(400, "Need local or generate location to upload the file"));
+  }
+
+  class UploadAudioFileCallback final : public FileManager::UploadCallback {
+    ActorId<TranscriptionManager> actor_id_;
+
+   public:
+    explicit UploadAudioFileCallback(ActorId<TranscriptionManager> actor_id) : actor_id_(actor_id) {
+    }
+
+    void on_upload_ok(FileUploadId file_upload_id, telegram_api::object_ptr<telegram_api::InputFile> input_file) final {
+      send_closure_later(actor_id_, &TranscriptionManager::on_upload_audio_file, file_upload_id, std::move(input_file));
+    }
+
+    void on_upload_error(FileUploadId file_upload_id, Status error) final {
+      send_closure_later(actor_id_, &TranscriptionManager::on_upload_audio_file_error, file_upload_id,
+                         std::move(error));
+    }
+  };
+
+  LOG(INFO) << "Upload audio " << file_upload_id << " for speech recognition";
+  td_->file_manager_->upload(file_upload_id, std::make_shared<UploadAudioFileCallback>(actor_id(this)), 1, 0);
+}
+
+void TranscriptionManager::on_upload_audio_file(FileUploadId file_upload_id,
+                                                telegram_api::object_ptr<telegram_api::InputFile> input_file) {
+  if (G()->close_flag()) {
+    return finish_audio_file_transcription(file_upload_id, G()->close_status());
+  }
+  LOG(INFO) << "Audio " << file_upload_id << " has been uploaded";
+  if (input_file == nullptr) {
+    return finish_audio_file_transcription(file_upload_id, Status::Error(500, "Failed to reupload the file"));
+  }
+
+  td_->create_handler<TranscribeAudioFileQuery>(
+         PromiseCreator::lambda([actor_id = actor_id(this), file_upload_id](
+                                    Result<telegram_api::object_ptr<telegram_api::messages_transcribedAudio>> r_audio) {
+           send_closure(actor_id, &TranscriptionManager::on_transcribed_audio_file, file_upload_id, std::move(r_audio));
+         }))
+      ->send(std::move(input_file));
+}
+
+void TranscriptionManager::on_upload_audio_file_error(FileUploadId file_upload_id, Status status) {
+  LOG(INFO) << "Audio " << file_upload_id << " has upload error " << status;
+  CHECK(status.is_error());
+  finish_audio_file_transcription(file_upload_id,
+                                  Status::Error(status.code() > 0 ? status.code() : 500, status.message()));
+}
+
+void TranscriptionManager::on_transcribed_audio_file(
+    FileUploadId file_upload_id, Result<telegram_api::object_ptr<telegram_api::messages_transcribedAudio>> r_audio) {
+  if (G()->close_flag()) {
+    return finish_audio_file_transcription(file_upload_id, G()->close_status());
+  }
+  if (r_audio.is_error()) {
+    on_transcription_error(r_audio.error());
+    return finish_audio_file_transcription(file_upload_id, r_audio.move_as_error());
+  }
+  auto audio = r_audio.move_as_ok();
+  on_transcription_trial_parameters(audio.get());
+  if (audio->transcription_id_ == 0) {
+    return finish_audio_file_transcription(file_upload_id, Status::Error(500, "Receive no transcription identifier"));
+  }
+  if (!audio->pending_) {
+    return finish_audio_file_transcription(file_upload_id, std::move(audio->text_));
+  }
+  on_partial_audio_file_transcription(file_upload_id, std::move(audio->text_));
+  subscribe_to_transcribed_audio_updates(
+      audio->transcription_id_, [actor_id = actor_id(this), file_upload_id](
+                                    Result<telegram_api::object_ptr<telegram_api::updateTranscribedAudio>> r_update) {
+        send_closure(actor_id, &TranscriptionManager::on_transcribed_audio_file_update, file_upload_id,
+                     std::move(r_update));
+      });
+}
+
+void TranscriptionManager::on_transcribed_audio_file_update(
+    FileUploadId file_upload_id, Result<telegram_api::object_ptr<telegram_api::updateTranscribedAudio>> r_update) {
+  if (r_update.is_error()) {
+    return finish_audio_file_transcription(file_upload_id, r_update.move_as_error());
+  }
+  auto update = r_update.move_as_ok();
+  if (!update->pending_) {
+    finish_audio_file_transcription(file_upload_id, std::move(update->text_));
+  } else {
+    on_partial_audio_file_transcription(file_upload_id, std::move(update->text_));
+  }
+}
+
+void TranscriptionManager::on_partial_audio_file_transcription(FileUploadId file_upload_id,
+                                                               string &&partial_text) const {
+  auto it = audio_file_transcriptions_.find(file_upload_id);
+  CHECK(it != audio_file_transcriptions_.end());
+  auto recognition_id = it->second.recognition_id_;
+  if (recognition_id == 0) {
+    return;
+  }
+  send_closure(G()->td(), &Td::send_update,
+               td_api::make_object<td_api::updateSpeechRecognitionInFile>(recognition_id, std::move(partial_text)));
+}
+
+void TranscriptionManager::finish_audio_file_transcription(FileUploadId file_upload_id, Result<string> r_text) {
+  auto it = audio_file_transcriptions_.find(file_upload_id);
+  CHECK(it != audio_file_transcriptions_.end());
+  auto promise = std::move(it->second.promise_);
+  audio_file_transcriptions_.erase(it);
+
+  td_->file_manager_->delete_partial_remote_location(file_upload_id);
+  auto file_id = file_upload_id.get_file_id();
+  if (td_->file_manager_->get_file_view(file_id).get_type() == FileType::SpeechRecognitionAudio) {
+    td_->file_manager_->delete_file(file_id, Promise<Unit>(), "finish_audio_file_transcription");
+  }
+
+  if (r_text.is_error()) {
+    return promise.set_error(r_text.move_as_error());
+  }
+  promise.set_value(td_api::make_object<td_api::text>(r_text.move_as_ok()));
+}
+
+void TranscriptionManager::get_speech_recognition_languages(
+    DialogId dialog_id, Promise<td_api::object_ptr<td_api::speechRecognitionLanguages>> &&promise) {
+  if (dialog_id != DialogId()) {
+    TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
+                                                                          "get_speech_recognition_languages"));
+  }
+  td_->create_handler<GetTranscriptionLangsQuery>(std::move(promise))->send(dialog_id);
+}
+
+void TranscriptionManager::get_speech_recognition_models(
+    int32 version, Promise<td_api::object_ptr<td_api::speechRecognitionModels>> &&promise) {
+  if (version <= 0) {
+    return promise.set_error(400, "Invalid version specified");
+  }
+  td_->create_handler<GetTranscriptionModelsQuery>(std::move(promise))->send(version);
+}
+
+void TranscriptionManager::reload_speech_recognition_models(int32 version, Promise<Unit> &&promise) {
+  get_speech_recognition_models(
+      version, PromiseCreator::lambda([promise = std::move(promise)](
+                                          Result<td_api::object_ptr<td_api::speechRecognitionModels>> result) mutable {
+        if (result.is_error()) {
+          promise.set_error(result.move_as_error());
+        } else {
+          promise.set_value(Unit());
+        }
+      }));
+}
+
+FileSourceId TranscriptionManager::get_speech_recognition_models_file_source_id(int32 version) {
+  if (version <= 0) {
+    return FileSourceId();
+  }
+  auto &source_id = speech_recognition_models_file_source_ids_[version];
+  if (!source_id.is_valid()) {
+    source_id = td_->file_reference_manager_->create_speech_recognition_models_file_source(version);
+  }
+  VLOG(file_references) << "Return " << source_id << " for speech recognition models " << version;
+  return source_id;
+}
+
+td_api::object_ptr<td_api::speechRecognitionModels> TranscriptionManager::get_speech_recognition_models_object(
+    int32 version, vector<telegram_api::object_ptr<telegram_api::transcriptionModel>> &&models) {
+  vector<td_api::object_ptr<td_api::speechRecognitionModel>> result;
+  td_api::object_ptr<td_api::document> language_detection_model;
+  td_api::object_ptr<td_api::document> voice_activity_detection_model;
+  td_api::object_ptr<td_api::document> paragraph_splitting_model;
+  vector<FileId> file_ids;
+  for (auto &model : models) {
+    td::remove_if(model->languages_, [](const string &language_code) { return language_code.empty(); });
+    td_api::object_ptr<td_api::document> *special_model = nullptr;
+    if (td::contains(model->languages_, "tinylid")) {
+      special_model = &language_detection_model;
+    } else if (td::contains(model->languages_, "silero-vad")) {
+      special_model = &voice_activity_detection_model;
+    } else if (td::contains(model->languages_, "tinypar")) {
+      special_model = &paragraph_splitting_model;
+    }
+    if (special_model != nullptr) {
+      if (model->languages_.size() != 1u || *special_model != nullptr) {
+        LOG(ERROR) << "Receive unexpected speech recognition model for " << model->languages_;
+        continue;
+      }
+    }
+    if (model->document_->get_id() != telegram_api::document::ID) {
+      LOG(ERROR) << "Receive speech recognition model without document";
+      continue;
+    }
+    auto parsed_document = td_->documents_manager_->on_get_document(
+        telegram_api::move_object_as<telegram_api::document>(model->document_), DialogId(), false, false);
+    if (parsed_document.type != Document::Type::General) {
+      LOG(ERROR) << "Receive invalid speech recognition model " << parsed_document;
+      continue;
+    }
+    append(file_ids, Document(Document::Type::General, parsed_document.file_id).get_file_ids(td_));
+    auto document = td_->documents_manager_->get_document_object(parsed_document.file_id, PhotoFormat::Jpeg);
+    if (special_model != nullptr) {
+      *special_model = std::move(document);
+    } else {
+      result.push_back(td_api::make_object<td_api::speechRecognitionModel>(
+          std::move(document), std::move(model->languages_), model->version_));
+    }
+  }
+
+  auto &registered_file_ids = speech_recognition_models_registered_file_ids_[version];
+  if (registered_file_ids != file_ids) {
+    td_->file_manager_->change_files_source(get_speech_recognition_models_file_source_id(version), registered_file_ids,
+                                            file_ids, "get_speech_recognition_models_object");
+    registered_file_ids = std::move(file_ids);
+  }
+
+  return td_api::make_object<td_api::speechRecognitionModels>(std::move(result), std::move(language_detection_model),
+                                                              std::move(voice_activity_detection_model),
+                                                              std::move(paragraph_splitting_model));
+}
+
 void TranscriptionManager::subscribe_to_transcribed_audio_updates(int64 transcription_id,
                                                                   TranscribedAudioHandler on_update) {
   CHECK(transcription_id != 0);
@@ -416,6 +769,15 @@ void TranscriptionManager::on_update_transcribed_audio(
   } else {
     it->second(std::move(update));
   }
+}
+
+void TranscriptionManager::on_update_transcribed_audio_file(
+    telegram_api::object_ptr<telegram_api::updateTranscribedAudioFile> &&update) {
+  auto audio_update = telegram_api::make_object<telegram_api::updateTranscribedAudio>();
+  audio_update->pending_ = update->pending_;
+  audio_update->transcription_id_ = update->transcription_id_;
+  audio_update->text_ = std::move(update->text_);
+  on_update_transcribed_audio(std::move(audio_update));
 }
 
 void TranscriptionManager::on_pending_audio_transcription_failed(int64 transcription_id, Status &&error) {

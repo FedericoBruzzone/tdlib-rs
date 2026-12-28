@@ -41,7 +41,7 @@ int32 PartsManager::set_streaming_offset(int64 offset, int64 limit) {
   if (offset < 0 || need_check_ || (!unknown_size_flag_ && get_size() < offset)) {
     streaming_offset_ = 0;
     LOG_IF(ERROR, offset != 0) << "Ignore streaming_offset " << offset << ", need_check_ = " << need_check_
-                               << ", unknown_size_flag_ = " << unknown_size_flag_ << ", size = " << get_size();
+                               << ", unknown_size_flag_ = " << unknown_size_flag_ << ", size = " << get_size_or_zero();
 
     return finish();
   }
@@ -216,6 +216,20 @@ int32 PartsManager::get_ready_prefix_count() {
 
 int64 PartsManager::get_streaming_offset() const {
   return streaming_offset_;
+}
+
+// returns the end of the shortest range starting at begin_part_id that contains max_count not ready parts,
+// but no further than end_part_id
+int32 PartsManager::get_not_ready_parts_end(int32 begin_part_id, int32 end_part_id, int32 max_count) const {
+  end_part_id = min(end_part_id, part_count_);
+  auto part_id = begin_part_id;
+  while (part_id < end_part_id && max_count > 0) {
+    if (part_status_[part_id] != PartStatus::Ready) {
+      max_count--;
+    }
+    part_id++;
+  }
+  return part_id;
 }
 
 string PartsManager::get_bitmask() {
@@ -440,11 +454,9 @@ int64 PartsManager::get_estimated_extra() const {
         int64 streaming_end = min(round_up(streaming_offset_ + streaming_limit_), size_);
         streaming_size = streaming_end - streaming_begin;
       } else {
-        if (streaming_offset_ < size_) {
-          int64 prefix = min(round_up(streaming_offset_ + streaming_limit_ - size_), size_);
-          int64 suffix = size_ - streaming_begin;
-          streaming_size = min(size_, prefix + suffix);
-        }
+        int64 prefix = min(round_up(streaming_offset_ + streaming_limit_ - size_), size_);
+        int64 suffix = streaming_offset_ < size_ ? size_ - streaming_begin : 0;
+        streaming_size = min(size_, prefix + suffix);
       }
     }
     int64 res = streaming_size;
@@ -509,6 +521,9 @@ Status PartsManager::init_common(const std::vector<int> &ready_parts) {
     bitmask_.set(i);
     auto part = get_part(i);
     ready_size_ += narrow_cast<int64>(part.size);
+    if (unknown_size_flag_) {
+      min_size_ = max(min_size_, part.offset + narrow_cast<int64>(part.size));
+    }
   }
 
   checked_prefix_size_ = get_ready_prefix_count() * narrow_cast<int64>(part_size_);

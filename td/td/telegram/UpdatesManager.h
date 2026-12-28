@@ -105,8 +105,6 @@ class UpdatesManager final : public Actor {
 
   size_t get_pending_pts_update_count();
 
-  static bool are_empty_updates(const telegram_api::Updates *updates_ptr);
-
   static FlatHashSet<int64> get_sent_messages_random_ids(const telegram_api::Updates *updates_ptr);
 
   static const telegram_api::Message *get_message_by_random_id(const telegram_api::Updates *updates_ptr,
@@ -485,6 +483,8 @@ class UpdatesManager final : public Actor {
 
   static bool is_channel_pts_update(const telegram_api::Update *update);
 
+  static bool is_secret_chat_creation_update(int32 constructor_id, const telegram_api::Update *update);
+
   static bool is_additional_service_message(const telegram_api::Message *message);
 
   static const vector<tl_object_ptr<telegram_api::Update>> *get_updates(const telegram_api::Updates *updates_ptr);
@@ -504,6 +504,8 @@ class UpdatesManager final : public Actor {
   bool is_acceptable_message_entities(const vector<tl_object_ptr<telegram_api::MessageEntity>> &message_entities) const;
 
   bool is_acceptable_reply_markup(const tl_object_ptr<telegram_api::ReplyMarkup> &reply_markup) const;
+
+  static bool is_community_dialog_peer(const telegram_api::object_ptr<telegram_api::DialogPeer> &dialog_peer);
 
   bool is_acceptable_message_reply_header(
       const telegram_api::object_ptr<telegram_api::MessageReplyHeader> &header) const;
@@ -614,8 +616,12 @@ class UpdatesManager final : public Actor {
 
   void on_update(tl_object_ptr<telegram_api::updatePinnedForumTopic> update, Promise<Unit> &&promise);
   void on_update(tl_object_ptr<telegram_api::updatePinnedForumTopics> update, Promise<Unit> &&promise);
+  void on_update(tl_object_ptr<telegram_api::updateEditForumTopic> update, Promise<Unit> &&promise);
 
   void on_update(tl_object_ptr<telegram_api::updatePinnedMessages> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateMessageWidgetData> update, Promise<Unit> &&promise);
+
   void on_update(tl_object_ptr<telegram_api::updatePinnedChannelMessages> update, Promise<Unit> &&promise);
 
   void on_update(tl_object_ptr<telegram_api::updateDraftMessage> update, Promise<Unit> &&promise);
@@ -740,6 +746,8 @@ class UpdatesManager final : public Actor {
 
   void on_update(tl_object_ptr<telegram_api::updateTranscribedAudio> update, Promise<Unit> &&promise);
 
+  void on_update(tl_object_ptr<telegram_api::updateTranscribedAudioFile> update, Promise<Unit> &&promise);
+
   void on_update(tl_object_ptr<telegram_api::updateAutoSaveSettings> update, Promise<Unit> &&promise);
 
   void on_update(tl_object_ptr<telegram_api::updateStory> update, Promise<Unit> &&promise);
@@ -797,6 +805,24 @@ class UpdatesManager final : public Actor {
   void on_update(tl_object_ptr<telegram_api::updateWebBrowserSettings> update, Promise<Unit> &&promise);
 
   void on_update(tl_object_ptr<telegram_api::updateWebBrowserException> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateBotWidgetQuery> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateInlineBotWidgetQuery> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateBotWidgetCopyQuery> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateBotProfileWidget> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateBotProfileWidgetData> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateBotProfileWidgetQuery> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateReadFeed> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateForYouSettings> update, Promise<Unit> &&promise);
+
+  void on_update(tl_object_ptr<telegram_api::updateSimBindState> update, Promise<Unit> &&promise);
 
   // unsupported updates
 

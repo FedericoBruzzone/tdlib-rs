@@ -7,6 +7,7 @@
 #include "td/telegram/ReplyMarkup.h"
 
 #include "td/telegram/Dependencies.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/td_api.h"
 #include "td/telegram/telegram_api.h"
 
@@ -225,6 +226,9 @@ static Result<unique_ptr<ReplyMarkup>> get_reply_markup(td_api::object_ptr<td_ap
       reply_markup->is_personal = show_keyboard_markup->is_personal_ && allow_personal;
       reply_markup->force_reply = show_keyboard_markup->force_reply_;
       reply_markup->placeholder = std::move(show_keyboard_markup->input_field_placeholder_);
+      if (!clean_input_string(reply_markup->placeholder)) {
+        return Status::Error(400, "Input field placeholder must be encoded in UTF-8");
+      }
 
       reply_markup->keyboard.reserve(show_keyboard_markup->rows_.size());
       int32 total_button_count = 0;
@@ -234,7 +238,7 @@ static Result<unique_ptr<ReplyMarkup>> get_reply_markup(td_api::object_ptr<td_ap
 
         int32 row_button_count = 0;
         for (auto &button : row) {
-          if (button->text_.empty() && button->icon_custom_emoji_id_ == 0) {
+          if (button == nullptr || (button->text_.empty() && button->icon_custom_emoji_id_ == 0)) {
             continue;
           }
 
@@ -271,7 +275,7 @@ static Result<unique_ptr<ReplyMarkup>> get_reply_markup(td_api::object_ptr<td_ap
 
         int32 row_button_count = 0;
         for (auto &button : row) {
-          if (button->text_.empty() && button->icon_custom_emoji_id_ == 0) {
+          if (button == nullptr || (button->text_.empty() && button->icon_custom_emoji_id_ == 0)) {
             continue;
           }
 
@@ -309,6 +313,9 @@ static Result<unique_ptr<ReplyMarkup>> get_reply_markup(td_api::object_ptr<td_ap
       reply_markup->type = ReplyMarkup::Type::ForceReply;
       reply_markup->is_personal = force_reply_markup->is_personal_ && allow_personal;
       reply_markup->placeholder = std::move(force_reply_markup->input_field_placeholder_);
+      if (!clean_input_string(reply_markup->placeholder)) {
+        return Status::Error(400, "Input field placeholder must be encoded in UTF-8");
+      }
       break;
     }
     default:
@@ -372,8 +379,7 @@ unique_ptr<ReplyMarkup> dup_reply_markup(const unique_ptr<ReplyMarkup> &reply_ma
   return result;
 }
 
-telegram_api::object_ptr<telegram_api::ReplyMarkup> ReplyMarkup::get_input_reply_markup(
-    UserManager *user_manager) const {
+telegram_api::object_ptr<telegram_api::ReplyMarkup> ReplyMarkup::get_input_reply_markup(Td *td) const {
   switch (type) {
     case ReplyMarkup::Type::InlineKeyboard: {
       vector<telegram_api::object_ptr<telegram_api::keyboardInlineButtonRow>> rows;
@@ -382,7 +388,7 @@ telegram_api::object_ptr<telegram_api::ReplyMarkup> ReplyMarkup::get_input_reply
         vector<telegram_api::object_ptr<telegram_api::keyboardInlineButton>> buttons;
         buttons.reserve(row.size());
         for (auto &button : row) {
-          buttons.push_back(button.get_input_keyboard_inline_button(user_manager));
+          buttons.push_back(button.get_input_keyboard_inline_button(td));
         }
         rows.push_back(telegram_api::make_object<telegram_api::keyboardInlineButtonRow>(std::move(buttons)));
       }
@@ -415,7 +421,7 @@ telegram_api::object_ptr<telegram_api::ReplyMarkup> ReplyMarkup::get_input_reply
   }
 }
 
-td_api::object_ptr<td_api::ReplyMarkup> ReplyMarkup::get_reply_markup_object(UserManager *user_manager) const {
+td_api::object_ptr<td_api::ReplyMarkup> ReplyMarkup::get_reply_markup_object(Td *td) const {
   switch (type) {
     case ReplyMarkup::Type::InlineKeyboard: {
       vector<vector<td_api::object_ptr<td_api::inlineKeyboardButton>>> rows;
@@ -424,7 +430,7 @@ td_api::object_ptr<td_api::ReplyMarkup> ReplyMarkup::get_reply_markup_object(Use
         vector<td_api::object_ptr<td_api::inlineKeyboardButton>> buttons;
         buttons.reserve(row.size());
         for (auto &button : row) {
-          buttons.push_back(button.get_inline_keyboard_button_object(user_manager));
+          buttons.push_back(button.get_inline_keyboard_button_object(td));
         }
         rows.push_back(std::move(buttons));
       }
@@ -486,21 +492,20 @@ bool ReplyMarkup::has_buy_button() const {
 }
 
 telegram_api::object_ptr<telegram_api::ReplyMarkup> get_input_reply_markup(
-    UserManager *user_manager, const unique_ptr<ReplyMarkup> &reply_markup) {
+    Td *td, const unique_ptr<ReplyMarkup> &reply_markup) {
   if (reply_markup == nullptr) {
     return nullptr;
   }
 
-  return reply_markup->get_input_reply_markup(user_manager);
+  return reply_markup->get_input_reply_markup(td);
 }
 
-td_api::object_ptr<td_api::ReplyMarkup> get_reply_markup_object(UserManager *user_manager,
-                                                                const unique_ptr<ReplyMarkup> &reply_markup) {
+td_api::object_ptr<td_api::ReplyMarkup> get_reply_markup_object(Td *td, const unique_ptr<ReplyMarkup> &reply_markup) {
   if (reply_markup == nullptr) {
     return nullptr;
   }
 
-  return reply_markup->get_reply_markup_object(user_manager);
+  return reply_markup->get_reply_markup_object(td);
 }
 
 void add_reply_markup_dependencies(Dependencies &dependencies, const ReplyMarkup *reply_markup) {

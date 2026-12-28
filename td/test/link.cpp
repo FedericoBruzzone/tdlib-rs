@@ -27,7 +27,9 @@ static void check_find_urls(const td::string &url, bool is_valid) {
   }
 
   {
-    if (is_valid && (td::begins_with(url_lower, "http") || td::begins_with(url_lower, "t.me")) &&
+    if (is_valid &&
+        (td::begins_with(url_lower, "http") || td::begins_with(url_lower, "t.me") ||
+         td::begins_with(url_lower, "tonsite://")) &&
         url.find('.') != td::string::npos && url.find(' ') == td::string::npos && url != "http://.." &&
         url.find("ra.ph") == td::string::npos && url.find("Aph") == td::string::npos) {
       auto urls = td::find_urls(url);
@@ -79,8 +81,25 @@ TEST(Link, check_link) {
   check_link("http://..", "http://../");
   check_link("..", "http://../");
   check_link("https://.", "");
-  check_link("tOnSiTe://google", "tonsite://google/");
-  check_link("tOnSiTe://google.ton?t=1#we", "tonsite://google.ton?t=1#we");
+  check_link("tOnSiTe://google", "");
+  check_link("tOnSiTe://google.ton?t=1#we", "tonsite://google.ton/?t=1#we");
+  check_link("tonsite://google.ton", "tonsite://google.ton/");
+  check_link("tonsite://GooGle.ton/Path?Query#Hash", "tonsite://google.ton/Path?Query#Hash");
+  check_link("tonsite://foundation.ton/", "tonsite://foundation.ton/");
+  check_link("tonsite://getting-started.ton/path?query#hash", "tonsite://getting-started.ton/path?query#hash");
+  check_link("tonsite://mysite.temp.ton", "tonsite://mysite.temp.ton/");
+  check_link("tonsite://durov.t.me", "tonsite://durov.t.me/");
+  check_link("tonsite://utoljjye6y4ixazesjofidlkrhyiakiwrmes3m5hthlc6ie2h72gllt.adnl/",
+             "tonsite://utoljjye6y4ixazesjofidlkrhyiakiwrmes3m5hthlc6ie2h72gllt.adnl/");
+  check_link("tonsite://user@google.ton:8080/path", "tonsite://user@google.ton:8080/path");
+  check_link("tonsite://1.2.3.4", "tonsite://1.2.3.4/");
+  check_link("tonsite:google.ton", "tonsite://google.ton/");
+  check_link("tonsite:/google.ton", "");
+  check_link("tonsite://", "");
+  check_link("tonsite://[::1]", "tonsite://[::1]/");
+  check_link("tonsite://http://google.ton", "");
+  check_link("tonsite://https://google.ton", "");
+  check_link("tonsite://HTTPS://google.ton", "");
 }
 
 static td::td_api::object_ptr<td::td_api::InternalLinkType> get_internal_link_type_object(
@@ -317,6 +336,10 @@ static auto bot_add_to_channel(const td::string &bot_username,
                                td::td_api::object_ptr<td::td_api::chatAdministratorRights> &&administrator_rights) {
   return td::td_api::make_object<td::td_api::internalLinkTypeBotAddToChannel>(bot_username,
                                                                               std::move(administrator_rights));
+}
+
+static auto bot_invite(const td::string &bot_username) {
+  return td::td_api::make_object<td::td_api::internalLinkTypeBotInvite>(bot_username);
 }
 
 static auto bot_start(const td::string &bot_username, const td::string &start_parameter) {
@@ -1370,6 +1393,7 @@ TEST(Link, parse_internal_link_part3) {
   parse_internal_link("t.me/iv/////1/?url=https://telegram.org&rhash=", nullptr);
   parse_internal_link("t.me/iv", nullptr);
   parse_internal_link("t.me/iv?#url=https://telegram.org&rhash=abcdef", nullptr);
+  parse_internal_link("t.me/iv?url=https://telegram.org/%FF&rhash=abcdef", nullptr);
   parse_internal_link("tg:iv?url=https://telegram.org&rhash=abcdef",
                       unknown_deep_link("tg://iv?url=https://telegram.org&rhash=abcdef"));
 
@@ -1582,6 +1606,39 @@ TEST(Link, parse_internal_link_part3) {
           2, "c745acd825f83bf7ef88d671ea69c90fd1c7e71f78b1079ec8ad3c231fed7a65",
           ton_connect_connect_request("https://tonconnect-sdk-demo-dapp.vercel.app/tonconnect-manifest.json", "", ""),
           "none", "", "01a0b488-27a9-7419-89bc-169fc31ba6fd"));
+
+  const td::string ton_connect_r =
+      "r=%7B%22manifestUrl%22%3A%22https%3A%2F%2Ftonconnect%2Dsdk%2Ddemo%2Ddapp%2Evercel%2Eapp%2Ftonconnect%2Dmanifest%"
+      "2Ejson%22%2C%22items%22%3A%5B%7B%22name%22%3A%22ton%5Faddr%22%7D%5D%7D";
+  parse_internal_link("tg:sendgrams?v=2&id=123&" + ton_connect_r + "&ret=none&e=1&trace_id=2",
+                      ton_connect(2, "123",
+                                  ton_connect_connect_request(
+                                      "https://tonconnect-sdk-demo-dapp.vercel.app/tonconnect-manifest.json", "", ""),
+                                  "none", "1", "2"));
+  parse_internal_link("tg:sendgrams?v=2&id=%FF&" + ton_connect_r + "&ret=none&e=1&trace_id=2",
+                      ton_wallet_transfer(nullptr, 0));
+  parse_internal_link("tg:sendgrams?v=2&id=123&" + ton_connect_r + "&ret=%FF&e=1&trace_id=2",
+                      ton_wallet_transfer(nullptr, 0));
+  parse_internal_link("tg:sendgrams?v=2&id=123&" + ton_connect_r + "&ret=none&e=%FF&trace_id=2",
+                      ton_wallet_transfer(nullptr, 0));
+  parse_internal_link("tg:sendgrams?v=2&id=123&" + ton_connect_r + "&ret=none&e=1&trace_id=%FF",
+                      ton_wallet_transfer(nullptr, 0));
+  parse_internal_link(
+      "t.me/"
+      "sendgrams?startapp=tonconnect-v__2-id__--FF-r__--7B--22manifestUrl--22--3A--22https--3A--2F--2Ftonconnect--"
+      "2Dsdk--2Ddemo--2Ddapp--2Evercel--2Eapp--2Ftonconnect--2Dmanifest--2Ejson--22--2C--22items--22--3A--5B--7B--"
+      "22name--22--3A--22ton--5Faddr--22--7D--5D--7D-ret__none",
+      ton_wallet_transfer(nullptr, 0));
+
+  const td::string ton_connect_startapp_link =
+      "t.me/sendgrams?startapp=tonconnect-v__2-id__123-r__--7B--22manifestUrl--22--3A--22https--3A--2F--2Fexample.com--"
+      "22--2C--22items--22--3A--5B--7B--22name--22--3A--22ton--5Faddr--22--7D--5D--7D-ret__none-trace--5Fid__1";
+  parse_internal_link(
+      ton_connect_startapp_link + "_",
+      ton_connect(2, "123", ton_connect_connect_request("https://example.com/", "", ""), "none", "", "1_"));
+  parse_internal_link(
+      ton_connect_startapp_link + "-",
+      ton_connect(2, "123", ton_connect_connect_request("https://example.com/", "", ""), "none", "", "1"));
 
   parse_internal_link("t.me/sendgrams?asdjlkass", ton_wallet_transfer(nullptr, 0));
   parse_internal_link("t.me/sendgrams", ton_wallet_transfer(nullptr, 0));
@@ -1960,6 +2017,8 @@ TEST(Link, parse_internal_link_part4) {
                       web_app("telegram", "Abc", "", true, false));
   parse_internal_link("tg:resolve?domain=telegram&&&&&&&appname=%41bc&startapp=&mode=fullscreen",
                       web_app("telegram", "Abc", "", false, true));
+  parse_internal_link("tg:resolve?domain=username&appname=asd&startapp=%D0%91", public_chat("username"));
+  parse_internal_link("tg:resolve?domain=username&appname=asd&startapp=%FF", public_chat("username"));
 
   parse_internal_link("t.me/username/0/a//s/as?appname=asd", public_chat("username"));
   parse_internal_link("t.me/username/aasdas/2?test=1&appname=asd#12312", public_chat("username"));
@@ -1979,6 +2038,8 @@ TEST(Link, parse_internal_link_part4) {
   parse_internal_link("t.me/username/asd?12312&startapp=qwe&mode=fullscreen",
                       web_app("username", "asd", "qwe", false, true));
   parse_internal_link("t.me/username/asdasd?startapp=0", web_app("username", "asdasd", "0", false, false));
+  parse_internal_link("t.me/username/asd?startapp=%D0%91", public_chat("username"));
+  parse_internal_link("t.me/username/asd?startapp=%FF", public_chat("username"));
   parse_internal_link("t.me/username/asd", web_app("username", "asd", "", false, false));
   parse_internal_link("t.me/username/", public_chat("username"));
   parse_internal_link("https://telegram.dog/tele%63ram/t%63st", web_app("telecram", "tcst", "", false, false));
@@ -2112,6 +2173,8 @@ TEST(Link, parse_internal_link_part4) {
   parse_internal_link("t.me/newbot/manager/testbot?name=asd", request_managed_bot("manager", "testbot", "asd"));
   parse_internal_link("t.me/newbot/manager/testBot?name=asd", request_managed_bot("manager", "testBot", "asd"));
   parse_internal_link("t.me/newbot/manager/testbOt?name=asd", request_managed_bot("manager", "testbOt", "asd"));
+  parse_internal_link("t.me/newbot/manager?name=%D0%91", request_managed_bot("manager", "bot", "\xD0\x91"));
+  parse_internal_link("t.me/newbot/manager/testbot?name=%FF", public_chat("newbot"));
 
   parse_internal_link("tg:newbot?manager=managerot&username=testbot&name=asd",
                       request_managed_bot("managerot", "testbot", "asd"));
@@ -2120,6 +2183,21 @@ TEST(Link, parse_internal_link_part4) {
                       unknown_deep_link("tg://newbot?manager=0manager&username=testbot"));
   parse_internal_link("tg:newbot?manager=managerot&username=0testbot",
                       unknown_deep_link("tg://newbot?manager=managerot&username=0testbot"));
+  parse_internal_link("tg:newbot?manager=managerot&username=testbot&name=%D0%91",
+                      request_managed_bot("managerot", "testbot", "\xD0\x91"));
+  parse_internal_link("tg:newbot?manager=managerot&username=testbot&name=%FF",
+                      unknown_deep_link("tg://newbot?manager=managerot&username=testbot&name=%FF"));
+
+  parse_internal_link("t.me/botinvite", public_chat("botinvite"));
+  parse_internal_link("t.me/botinvite/0testbot", public_chat("botinvite"));
+  parse_internal_link("t.me/botinvite/testbot", bot_invite("testbot"));
+  parse_internal_link("t.me/botinvite/testbot?asd", bot_invite("testbot"));
+  parse_internal_link("https://t.me/botinvite/testbot", bot_invite("testbot"));
+
+  parse_internal_link("tg:botinvite?username=testbot", bot_invite("testbot"));
+  parse_internal_link("tg://botinvite?username=testbot&asd", bot_invite("testbot"));
+  parse_internal_link("tg:botinvite?username=0testbot", unknown_deep_link("tg://botinvite?username=0testbot"));
+  parse_internal_link("tg:botinvite", unknown_deep_link("tg://botinvite"));
 
   parse_internal_link("tg://settings", settings());
   parse_internal_link("tg://setting", unknown_deep_link("tg://setting"));

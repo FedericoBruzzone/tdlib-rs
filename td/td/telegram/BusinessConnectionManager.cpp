@@ -12,6 +12,7 @@
 #include "td/telegram/ChatManager.h"
 #include "td/telegram/DialogManager.h"
 #include "td/telegram/EphemeralMessageId.h"
+#include "td/telegram/files/FileId.h"
 #include "td/telegram/files/FileManager.h"
 #include "td/telegram/files/FileType.h"
 #include "td/telegram/Global.h"
@@ -39,6 +40,7 @@
 #include "td/telegram/td_api.h"
 #include "td/telegram/telegram_api.h"
 #include "td/telegram/ToDoList.h"
+#include "td/telegram/UpdatesManager.h"
 #include "td/telegram/UserId.h"
 #include "td/telegram/UserManager.h"
 
@@ -186,8 +188,8 @@ class BusinessConnectionManager::SendBusinessMessageQuery final : public Td::Res
             flags, message_->disable_web_page_preview_, message_->disable_notification_, false, false,
             message_->noforwards_, false, message_->invert_media_, false, std::move(input_peer), std::move(reply_to),
             message_text == nullptr ? string() : message_text->text, message_->random_id_,
-            get_input_reply_markup(td_->user_manager_.get(), message_->reply_markup_), std::move(entities), 0, 0,
-            nullptr, nullptr, message_->effect_id_.get(), 0, nullptr, std::move(input_rich_message)),
+            get_input_reply_markup(td_, message_->reply_markup_), std::move(entities), 0, 0, nullptr, nullptr,
+            message_->effect_id_.get(), 0, nullptr, std::move(input_rich_message)),
         td_->business_connection_manager_->get_business_connection_dc_id(message_->business_connection_id_),
         {{message_->dialog_id_}}));
   }
@@ -236,12 +238,12 @@ class BusinessConnectionManager::SendBusinessMediaQuery final : public Td::Resul
     auto entities = get_input_message_entities(td_->user_manager_.get(), message_text, "SendBusinessMediaQuery");
     send_query(G()->net_query_creator().create_with_prefix(
         message_->business_connection_id_.get_invoke_prefix(),
-        telegram_api::messages_sendMedia(
-            flags, message_->disable_notification_, false, false, message_->noforwards_, false, message_->invert_media_,
-            false, std::move(input_peer), std::move(reply_to), std::move(input_media),
-            message_text == nullptr ? string() : message_text->text, message_->random_id_,
-            get_input_reply_markup(td_->user_manager_.get(), message_->reply_markup_), std::move(entities), 0, 0,
-            nullptr, nullptr, message_->effect_id_.get(), 0, nullptr),
+        telegram_api::messages_sendMedia(flags, message_->disable_notification_, false, false, message_->noforwards_,
+                                         false, message_->invert_media_, false, std::move(input_peer),
+                                         std::move(reply_to), std::move(input_media),
+                                         message_text == nullptr ? string() : message_text->text, message_->random_id_,
+                                         get_input_reply_markup(td_, message_->reply_markup_), std::move(entities), 0,
+                                         0, nullptr, nullptr, message_->effect_id_.get(), 0, nullptr),
         td_->business_connection_manager_->get_business_connection_dc_id(message_->business_connection_id_),
         {{message_->dialog_id_}}));
   }
@@ -397,7 +399,7 @@ class BusinessConnectionManager::EditBusinessMessageQuery final : public Td::Res
     business_connection_id_ = std::move(business_connection_id);
     dialog_id_ = dialog_id;
 
-    auto input_reply_markup = get_input_reply_markup(td_->user_manager_.get(), reply_markup);
+    auto input_reply_markup = get_input_reply_markup(td_, reply_markup);
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Know);
     CHECK(input_peer != nullptr);
 
@@ -454,7 +456,7 @@ class BusinessConnectionManager::StopBusinessPollQuery final : public Td::Result
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Know);
     CHECK(input_peer != nullptr);
 
-    auto input_reply_markup = get_input_reply_markup(td_->user_manager_.get(), reply_markup);
+    auto input_reply_markup = get_input_reply_markup(td_, reply_markup);
     auto poll = telegram_api::make_object<telegram_api::poll>(
         0, 0, true, false, false, false, false, false, false, false, true, false,
         telegram_api::make_object<telegram_api::textWithEntities>(string(), Auto()), Auto(), 0, 0, vector<string>(), 0);
@@ -641,14 +643,12 @@ class UpdateBusinessProfileQuery final : public Td::ResultHandler {
 
 class UpdateBusinessUsernameQuery final : public Td::ResultHandler {
   Promise<Unit> promise_;
-  UserId user_id_;
 
  public:
   explicit UpdateBusinessUsernameQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
   }
 
-  void send(const BusinessConnectionId &business_connection_id, UserId user_id, const string &username) {
-    user_id_ = user_id;
+  void send(const BusinessConnectionId &business_connection_id, const string &username) {
     send_query(G()->net_query_creator().create_with_prefix(
         business_connection_id.get_invoke_prefix(), telegram_api::account_updateUsername(username),
         td_->business_connection_manager_->get_business_connection_dc_id(business_connection_id)));
@@ -777,6 +777,7 @@ class TransferBusinessStarsQuery final : public Td::ResultHandler {
     switch (payment_result->get_id()) {
       case telegram_api::payments_paymentResult::ID: {
         auto result = telegram_api::move_object_as<telegram_api::payments_paymentResult>(payment_result);
+        td_->updates_manager_->process_updates_users_and_chats(result->updates_.get());
         promise_.set_value(Unit());
         break;
       }
@@ -902,7 +903,9 @@ void BusinessConnectionManager::tear_down() {
 }
 
 Status BusinessConnectionManager::check_business_connection(const BusinessConnectionId &connection_id) const {
-  CHECK(td_->auth_manager_->is_bot());
+  if (!td_->auth_manager_->is_bot()) {
+    return Status::Error(400, "Only bots can use business connections");
+  }
   auto connection = business_connections_.get_pointer(connection_id);
   if (connection == nullptr) {
     return Status::Error(400, "Business connection not found");
@@ -913,7 +916,9 @@ Status BusinessConnectionManager::check_business_connection(const BusinessConnec
 
 Status BusinessConnectionManager::check_business_connection(const BusinessConnectionId &connection_id,
                                                             DialogId dialog_id) const {
-  CHECK(td_->auth_manager_->is_bot());
+  if (!td_->auth_manager_->is_bot()) {
+    return Status::Error(400, "Only bots can use business connections");
+  }
   auto connection = business_connections_.get_pointer(connection_id);
   if (connection == nullptr) {
     return Status::Error(400, "Business connection not found");
@@ -1040,7 +1045,7 @@ void BusinessConnectionManager::get_business_connection(
   }
 
   if (connection_id.is_empty()) {
-    return promise.set_error(400, "Connection iedntifier must be non-empty");
+    return promise.set_error(400, "Connection identifier must be non-empty");
   }
 
   auto &queries = get_business_connection_queries_[connection_id];
@@ -1162,6 +1167,10 @@ Result<InputMessageContent> BusinessConnectionManager::process_input_message_con
   if (message_content_id == td_api::inputMessageForwarded::ID) {
     return Status::Error(400, "Can't forward messages as business");
   }
+  if (message_content_id == td_api::inputMessageWidget::ID ||
+      message_content_id == td_api::inputMessageSharedWidget::ID) {
+    return Status::Error(400, "Can't send widgets as business");
+  }
   return get_input_message_content(td_->dialog_manager_->get_my_dialog_id(), std::move(input_message_content), td_,
                                    true);
 }
@@ -1210,6 +1219,12 @@ void BusinessConnectionManager::send_message(BusinessConnectionId business_conne
   do_send_message(std::move(message), std::move(promise));
 }
 
+static bool has_full_non_web_remote_location(const FileManager *file_manager, FileId file_id) {
+  auto file_view = file_manager->get_file_view(file_id);
+  const auto *full_remote_location = file_view.get_full_remote_location();
+  return full_remote_location != nullptr && !full_remote_location->is_web();
+}
+
 void BusinessConnectionManager::do_send_message(unique_ptr<PendingMessage> &&message,
                                                 Promise<td_api::object_ptr<td_api::businessMessage>> &&promise) {
   LOG(INFO) << "Send business message to " << message->dialog_id_;
@@ -1244,7 +1259,7 @@ void BusinessConnectionManager::do_send_message(unique_ptr<PendingMessage> &&mes
         }));
   }
 
-  if (can_message_content_have_multiple_files(content_type)) {
+  if (can_message_content_have_multiple_files(content_type) || content_type == MessageContentType::Invoice) {
     auto message_contents = get_individual_message_contents(td_, content);
     auto request_id = ++current_media_group_send_request_id_;
     auto &request = media_group_send_requests_[request_id];
@@ -1264,7 +1279,7 @@ void BusinessConnectionManager::do_send_message(unique_ptr<PendingMessage> &&mes
                         .media_);
       auto file_id = fake_message->file_upload_id_.get_file_id();
       if (input_media != nullptr || !file_id.is_valid()) {
-        if (!file_id.is_valid() || td_->file_manager_->get_file_view(file_id).has_full_remote_location()) {
+        if (!file_id.is_valid() || has_full_non_web_remote_location(td_->file_manager_.get(), file_id)) {
           UploadMediaResult result;
           result.message_ = std::move(fake_message);
           result.input_media_ = std::move(input_media);
@@ -1568,8 +1583,7 @@ void BusinessConnectionManager::do_send_message_album(int64 request_id, Business
     if (input_media != nullptr) {
       auto file_id = message->file_upload_id_.get_file_id();
       CHECK(file_id.is_valid());
-      FileView file_view = td_->file_manager_->get_file_view(file_id);
-      if (file_view.has_full_remote_location()) {
+      if (has_full_non_web_remote_location(td_->file_manager_.get(), file_id)) {
         UploadMediaResult result;
         result.message_ = std::move(message);
         result.input_media_ = std::move(input_media);
@@ -1707,10 +1721,9 @@ void BusinessConnectionManager::finish_upload_message_internal_media(int64 reque
 }
 
 void BusinessConnectionManager::on_fail_send_message(unique_ptr<PendingMessage> &&message, const Status &error) {
-  int32 error_code = error.code();
-  string error_message = error.message().str();
-  MessagesManager::process_send_message_fail_error(error_code, error_message, message->dialog_id_,
-                                                   td_->auth_manager_->is_bot(), message->content_->get_type());
+  auto processed_error = MessageQueryManager::process_send_message_fail_error(
+      error.clone(), message->dialog_id_, td_->auth_manager_->is_bot(), false, message->content_->get_type());
+  auto error_code = processed_error.code();
   if (error_code != 403 && !(error_code == 500 && G()->close_flag())) {
     LOG(WARNING) << "Failed to send business message by "
                  << get_business_connection_user_id(message->business_connection_id_) << " in " << message->dialog_id_
@@ -1732,7 +1745,7 @@ void BusinessConnectionManager::edit_business_message_text(
   int32 new_message_content_type = input_message_content->get_id();
   if (new_message_content_type != td_api::inputMessageText::ID &&
       new_message_content_type != td_api::inputMessageRichMessage::ID) {
-    return promise.set_error(400, "Input message content type must be InputMessageText or inputMessageRichMessage");
+    return promise.set_error(400, "Input message content type must be inputMessageText or inputMessageRichMessage");
   }
 
   auto is_bot = td_->auth_manager_->is_bot();
@@ -1800,7 +1813,7 @@ void BusinessConnectionManager::edit_business_message_media(
                      get_input_message_content(DialogId(), std::move(input_message_content), td_, true));
   auto content_type = content.content->get_type();
   if (!is_editable_media_message_content(content_type)) {
-    return promise.set_error(400, "Unsupported input message content type");
+    return promise.set_error(400, "Unallowed message content specified");
   }
   if (!content.ttl.is_empty()) {
     return promise.set_error(400, "Can't enable self-destruction for media");
@@ -1915,9 +1928,7 @@ void BusinessConnectionManager::set_business_username(BusinessConnectionId busin
   if (!username.empty() && !is_allowed_username(username)) {
     return promise.set_error(400, "Username is invalid");
   }
-  auto user_id = get_business_connection_user_id(business_connection_id);
-
-  td_->create_handler<UpdateBusinessUsernameQuery>(std::move(promise))->send(business_connection_id, user_id, username);
+  td_->create_handler<UpdateBusinessUsernameQuery>(std::move(promise))->send(business_connection_id, username);
 }
 
 void BusinessConnectionManager::set_business_gift_settings(BusinessConnectionId business_connection_id,

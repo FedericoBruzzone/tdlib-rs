@@ -19,6 +19,7 @@
 #include "td/telegram/MessageExtendedMedia.h"
 #include "td/telegram/MessageId.h"
 #include "td/telegram/MessageSender.h"
+#include "td/telegram/misc.h"
 #include "td/telegram/PasswordManager.h"
 #include "td/telegram/Photo.h"
 #include "td/telegram/ServerMessageId.h"
@@ -31,6 +32,7 @@
 #include "td/telegram/Td.h"
 #include "td/telegram/TdDb.h"
 #include "td/telegram/telegram_api.h"
+#include "td/telegram/TempPasswordState.h"
 #include "td/telegram/TonAmount.h"
 #include "td/telegram/UpdatesManager.h"
 #include "td/telegram/UserManager.h"
@@ -1262,6 +1264,36 @@ class GetStarsRevenueWithdrawalUrlQuery final : public Td::ResultHandler {
   }
 };
 
+class WithdrawStarsRevenueToWalletQuery final : public Td::ResultHandler {
+  Promise<Unit> promise_;
+
+ public:
+  explicit WithdrawStarsRevenueToWalletQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
+  }
+
+  void send(const string &temp_password) {
+    send_query(G()->net_query_creator().create(telegram_api::payments_withdrawStarsRevenueToWallet(
+        0, true, telegram_api::make_object<telegram_api::inputPeerSelf>(), 0, BufferSlice(temp_password))));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::payments_withdrawStarsRevenueToWallet>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    bool result = result_ptr.move_as_ok();
+    if (!result) {
+      return on_error(Status::Error(500, "Internal Server Error: failed to withdraw Grams"));
+    }
+    promise_.set_value(Unit());
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
 class GetStarsRevenueAdsAccountUrlQuery final : public Td::ResultHandler {
   Promise<string> promise_;
   DialogId dialog_id_;
@@ -1587,9 +1619,7 @@ void StarManager::get_star_transactions(td_api::object_ptr<td_api::MessageSender
                                         Promise<td_api::object_ptr<td_api::starTransactions>> &&promise) {
   TRY_RESULT_PROMISE(promise, dialog_id, get_message_sender_dialog_id(td_, owner_id, true, false));
   TRY_STATUS_PROMISE(promise, can_manage_stars(dialog_id, true));
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   td_->stickers_manager_->load_premium_gift_sticker_set(PromiseCreator::lambda(
       [actor_id = actor_id(this), dialog_id, subscription_id, offset, limit, direction = std::move(direction),
        promise = std::move(promise)](Result<Unit> &&result) mutable {
@@ -1615,9 +1645,7 @@ void StarManager::do_get_star_transactions(DialogId dialog_id, const string &sub
 void StarManager::get_ton_transactions(const string &offset, int32 limit,
                                        td_api::object_ptr<td_api::TransactionDirection> &&direction,
                                        Promise<td_api::object_ptr<td_api::tonTransactions>> &&promise) {
-  if (limit < 0) {
-    return promise.set_error(400, "Limit must be non-negative");
-  }
+  TRY_STATUS_PROMISE(promise, check_limit(limit, true));
   td_->stickers_manager_->load_ton_gift_sticker_set(
       PromiseCreator::lambda([actor_id = actor_id(this), offset, limit, direction = std::move(direction),
                               promise = std::move(promise)](Result<Unit> &&result) mutable {
@@ -1713,6 +1741,14 @@ void StarManager::get_ton_revenue_statistics(bool is_dark,
 
 void StarManager::get_ton_withdrawal_url(const string &password, Promise<string> &&promise) {
   get_withdrawal_url(td_->dialog_manager_->get_my_dialog_id(), true, 0, password, std::move(promise));
+}
+
+void StarManager::withdraw_ton_revenue(Promise<Unit> &&promise) {
+  auto temp_password_state = PasswordManager::get_temp_password_state_sync();
+  if (!temp_password_state.has_temp_password) {
+    return promise.set_error(400, "Temporary password required to withdraw Grams");
+  }
+  td_->create_handler<WithdrawStarsRevenueToWalletQuery>(std::move(promise))->send(temp_password_state.temp_password);
 }
 
 void StarManager::get_star_ad_account_url(const td_api::object_ptr<td_api::MessageSender> &owner_id,

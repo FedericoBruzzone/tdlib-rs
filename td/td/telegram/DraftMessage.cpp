@@ -6,6 +6,7 @@
 //
 #include "td/telegram/DraftMessage.h"
 
+#include "td/telegram/AiComposeStyle.h"
 #include "td/telegram/Dependencies.h"
 #include "td/telegram/Global.h"
 #include "td/telegram/MessageContent.h"
@@ -23,6 +24,7 @@
 
 #include "td/utils/logging.h"
 #include "td/utils/tl_helpers.h"
+#include "td/utils/utf8.h"
 
 namespace td {
 
@@ -44,7 +46,7 @@ class DraftMessageContentVideoNote final : public DraftMessageContent {
   }
 
   td_api::object_ptr<td_api::DraftMessageContent> get_draft_message_content_object() const final {
-    return td_api::make_object<td_api::draftMessageContentVideoNote>(path_, duration_, length_,
+    return td_api::make_object<td_api::draftMessageContentVideoNote>(check_utf8(path_) ? path_ : string(), duration_, length_,
                                                                      ttl_.get_message_self_destruct_type_object());
   }
 
@@ -119,7 +121,7 @@ class DraftMessageContentVoiceNote final : public DraftMessageContent {
   }
 
   td_api::object_ptr<td_api::DraftMessageContent> get_draft_message_content_object() const final {
-    return td_api::make_object<td_api::draftMessageContentVoiceNote>(path_, duration_, waveform_,
+    return td_api::make_object<td_api::draftMessageContentVoiceNote>(check_utf8(path_) ? path_ : string(), duration_, waveform_,
                                                                      ttl_.get_message_self_destruct_type_object());
   }
 
@@ -363,6 +365,10 @@ DraftMessage::DraftMessage(Td *td, telegram_api::object_ptr<telegram_api::draftM
   }
   message_effect_id_ = MessageEffectId(draft_message->effect_);
   suggested_post_ = SuggestedPost::get_suggested_post(std::move(draft_message->suggested_post_));
+  if (suggested_post_ != nullptr && suggested_post_->has_gram_price()) {
+    // suggested posts with a price in Grams can't be sent
+    suggested_post_ = nullptr;
+  }
 }
 
 Result<unique_ptr<DraftMessage>> DraftMessage::get_draft_message(
@@ -523,6 +529,32 @@ vector<InputDialogId> get_draft_message_reply_input_dialog_ids(
       UNREACHABLE();
   }
   return {};
+}
+
+unique_ptr<AiComposeStyle> get_draft_message_ai_compose_style(
+    telegram_api::object_ptr<telegram_api::DraftMessage> &draft_message) {
+  if (draft_message == nullptr) {
+    return nullptr;
+  }
+  telegram_api::object_ptr<telegram_api::inputAiComposeStyle> ai_style;
+  switch (draft_message->get_id()) {
+    case telegram_api::draftMessageEmpty::ID:
+      ai_style = std::move(static_cast<telegram_api::draftMessageEmpty *>(draft_message.get())->ai_style_);
+      break;
+    case telegram_api::draftMessage::ID:
+      ai_style = std::move(static_cast<telegram_api::draftMessage *>(draft_message.get())->ai_style_);
+      break;
+    default:
+      UNREACHABLE();
+  }
+  if (ai_style == nullptr) {
+    return nullptr;
+  }
+  auto ai_compose_style = make_unique<AiComposeStyle>(std::move(ai_style));
+  if (ai_compose_style->is_empty()) {
+    return nullptr;
+  }
+  return ai_compose_style;
 }
 
 }  // namespace td

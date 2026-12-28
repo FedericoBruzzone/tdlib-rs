@@ -76,9 +76,12 @@ class ForumTopicManager final : public Actor {
   void get_forum_topic_link(DialogId dialog_id, ForumTopicId forum_topic_id,
                             Promise<td_api::object_ptr<td_api::messageLink>> &&promise);
 
-  void get_forum_topics(DialogId dialog_id, string query, int32 offset_date, MessageId offset_message_id,
+  void get_forum_topics(DialogId dialog_id, string query, CustomEmojiId icon_custom_emoji_id, bool exclude_open,
+                        bool exclude_closed, int32 offset_date, MessageId offset_message_id,
                         ForumTopicId offset_forum_topic_id, int32 limit,
                         Promise<td_api::object_ptr<td_api::forumTopics>> promise);
+
+  void get_forum_topic_popular_icons(DialogId dialog_id, Promise<td_api::object_ptr<td_api::stickers>> &&promise);
 
   void toggle_forum_topic_is_closed(DialogId dialog_id, ForumTopicId forum_topic_id, bool is_closed,
                                     Promise<Unit> &&promise);
@@ -121,12 +124,13 @@ class ForumTopicManager final : public Actor {
 
   void on_update_pinned_forum_topics(DialogId dialog_id, vector<ForumTopicId> forum_topic_ids);
 
+  void on_update_forum_topic_edited(DialogId dialog_id, ForumTopicId forum_topic_id,
+                                    const ForumTopicEditedData &edited_data);
+
   void on_forum_topic_edited(DialogId dialog_id, ForumTopicId forum_topic_id, const ForumTopicEditedData &edited_data);
 
   bool on_get_forum_topic_error(DialogId dialog_id, ForumTopicId forum_topic_id, const Status &status,
                                 const char *source);
-
-  void on_get_forum_topic_info(DialogId dialog_id, const ForumTopicInfo &topic_info, const char *source);
 
   void on_get_forum_topic_infos(DialogId dialog_id, vector<tl_object_ptr<telegram_api::ForumTopic>> &&forum_topics,
                                 const char *source);
@@ -173,7 +177,7 @@ class ForumTopicManager final : public Actor {
 
   static Status can_be_forum_topic_id(ForumTopicId forum_topic_id);
 
-  DialogTopics *add_dialog_topics(DialogId dialog_id);
+  DialogTopics *add_dialog_topics(DialogId dialog_id, const char *source);
 
   DialogTopics *get_dialog_topics(DialogId dialog_id);
 

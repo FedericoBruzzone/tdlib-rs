@@ -81,6 +81,7 @@ class StoryManager final : public Actor {
     vector<MediaArea> areas_;
     vector<StoryAlbumId> album_ids_;
     FormattedText caption_;
+    FileId music_file_id_;
     int64 global_id_ = 0;
 
     template <class StorerT>
@@ -234,6 +235,7 @@ class StoryManager final : public Actor {
   void send_story(DialogId dialog_id, td_api::object_ptr<td_api::InputStoryContent> &&input_story_content,
                   td_api::object_ptr<td_api::inputStoryAreas> &&input_areas,
                   td_api::object_ptr<td_api::formattedText> &&input_caption,
+                  td_api::object_ptr<td_api::inputAudio> &&music,
                   td_api::object_ptr<td_api::StoryPrivacySettings> &&settings, vector<StoryAlbumId> story_album_ids,
                   int32 active_period, td_api::object_ptr<td_api::storyFullId> &&from_story_full_id, bool is_pinned,
                   bool protect_content, Promise<td_api::object_ptr<td_api::story>> &&promise);
@@ -258,6 +260,11 @@ class StoryManager final : public Actor {
 
   void edit_story_cover(DialogId owner_dialog_id, StoryId story_id, double main_frame_timestamp,
                         Promise<Unit> &&promise);
+
+  void edit_story_music(DialogId owner_dialog_id, StoryId story_id, td_api::object_ptr<td_api::inputAudio> &&music,
+                        Promise<Unit> &&promise);
+
+  void do_edit_story_music(DialogId owner_dialog_id, StoryId story_id, FileId music_file_id, Promise<Unit> &&promise);
 
   void set_story_privacy_settings(StoryId story_id, td_api::object_ptr<td_api::StoryPrivacySettings> &&settings,
                                   Promise<Unit> &&promise);
@@ -331,8 +338,10 @@ class StoryManager final : public Actor {
   void get_story_album_stories(DialogId owner_dialog_id, StoryAlbumId story_album_id, int32 offset, int32 limit,
                                Promise<td_api::object_ptr<td_api::stories>> &&promise);
 
-  void update_story_albums(DialogId owner_dialog_id, const vector<StoryId> &story_ids, StoryAlbumId story_album_id,
-                           bool is_add);
+  vector<StoryId> update_story_albums(DialogId owner_dialog_id, const vector<StoryId> &story_ids,
+                                      StoryAlbumId story_album_id, bool is_add);
+
+  void on_story_album_deleted(DialogId owner_dialog_id, StoryAlbumId story_album_id);
 
   void create_story_album(DialogId owner_dialog_id, const string &title, const vector<StoryId> &story_ids,
                           Promise<td_api::object_ptr<td_api::storyAlbum>> &&promise);
@@ -413,6 +422,8 @@ class StoryManager final : public Actor {
                         QuickReplyMessageFullId quick_reply_message_full_id, const char *source);
 
   void register_story_album(StoryAlbumFullId story_album_full_id, const StoryAlbum &story_album);
+
+  bool remove_deleted_story_album_ids(DialogId owner_dialog_id, vector<StoryAlbumId> &story_album_ids) const;
 
   td_api::object_ptr<td_api::story> get_story_object(StoryFullId story_full_id) const;
 
@@ -500,6 +511,11 @@ class StoryManager final : public Actor {
   bool can_delete_stories(DialogId owner_dialog_id) const;
 
   bool can_edit_story(StoryFullId story_full_id, const Story *story) const;
+
+  Status check_story_music_can_be_edited(StoryFullId story_full_id) const;
+
+  Result<telegram_api::object_ptr<telegram_api::InputDocument>> get_story_music_input_document(
+      FileId music_file_id) const;
 
   bool can_set_story_privacy_settings(StoryFullId story_full_id, const Story *story) const;
 
@@ -640,8 +656,7 @@ class StoryManager final : public Actor {
 
   void change_story_files(StoryFullId story_full_id, const Story *story, const vector<FileId> &old_file_ids);
 
-  void do_get_story(StoryFullId story_full_id, Result<Unit> &&result,
-                    Promise<td_api::object_ptr<td_api::story>> &&promise);
+  void do_get_story(StoryFullId story_full_id, Promise<td_api::object_ptr<td_api::story>> &&promise);
 
   void on_reload_story(StoryFullId story_full_id, Result<Unit> &&result);
 
@@ -651,7 +666,14 @@ class StoryManager final : public Actor {
 
   Result<StoryId> get_next_yet_unsent_story_id(DialogId dialog_id);
 
+  void send_new_story(DialogId dialog_id, StoryFullId forward_from_story_full_id, unique_ptr<Story> &&story,
+                      Promise<td_api::object_ptr<td_api::story>> &&promise);
+
   void do_send_story(unique_ptr<PendingStory> &&pending_story, vector<int> bad_parts);
+
+  void do_upload_story(unique_ptr<PendingStory> &&pending_story, vector<int> bad_parts);
+
+  void on_repair_story_music_file_reference(unique_ptr<PendingStory> &&pending_story, Result<Unit> &&result);
 
   void on_upload_story(FileUploadId file_upload_id, telegram_api::object_ptr<telegram_api::InputFile> input_file);
 
@@ -769,6 +791,8 @@ class StoryManager final : public Actor {
   WaitFreeHashMap<StoryAlbumFullId, FileSourceId, StoryAlbumFullIdHash> story_album_full_id_to_file_source_id_;
 
   WaitFreeHashMap<StoryAlbumFullId, vector<FileId>, StoryAlbumFullIdHash> story_album_file_ids_;
+
+  FlatHashSet<StoryAlbumFullId, StoryAlbumFullIdHash> deleted_story_album_full_ids_;
 
   WaitFreeHashMap<DialogId, unique_ptr<ActiveStories>, DialogIdHash> active_stories_;
 

@@ -31,7 +31,7 @@ class RichText;
 class Td;
 
 class RichMessage {
-  enum class InputType : int32 { None, Markdown, Html };
+  enum class InputType : int32 { None, Markdown, Html, Size };
 
   vector<unique_ptr<WebPageBlock>> blocks_;
   bool is_rtl_ = false;
@@ -90,6 +90,8 @@ class RichMessage {
   bool need_reget() const;
 
   int32 get_index_mask() const;
+
+  const string *get_login_button_url(int64 button_id) const;
 
   telegram_api::object_ptr<telegram_api::InputRichMessage> get_input_rich_message(
       const Td *td, bool with_input_media = false,

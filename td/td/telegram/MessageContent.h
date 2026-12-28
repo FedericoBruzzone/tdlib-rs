@@ -57,7 +57,6 @@ struct Photo;
 class RepliedMessageInfo;
 class RichMessage;
 class Td;
-class Venue;
 
 // Do not forget to update merge_message_contents and compare_message_contents when one of the inheritors of this class changes
 class MessageContent {
@@ -107,7 +106,7 @@ unique_ptr<MessageContent> create_empty_text_message_content();
 
 unique_ptr<MessageContent> create_text_message_content(string text, vector<MessageEntity> entities,
                                                        WebPageId web_page_id, bool force_small_media,
-                                                       bool force_large_media, bool skip_confitmation,
+                                                       bool force_large_media, bool skip_confirmation,
                                                        string &&web_page_url);
 
 unique_ptr<MessageContent> create_rich_message_content(RichMessage &&rich_message);
@@ -123,8 +122,6 @@ unique_ptr<MessageContent> create_photo_message_content(Photo photo, FileId vide
 unique_ptr<MessageContent> create_video_message_content(FileId file_id, Photo cover, int32 start_timestamp);
 
 unique_ptr<MessageContent> create_voice_note_message_content(FileId voice_note_file_id);
-
-unique_ptr<MessageContent> create_contact_registered_message_content();
 
 unique_ptr<MessageContent> create_gram_transfer_message_content(int64 amount, const string &peer_address,
                                                                 const string &transaction_id, const string &comment,
@@ -217,8 +214,6 @@ bool get_message_content_poll_is_anonymous(const Td *td, const MessageContent *c
 
 bool get_message_content_poll_is_closed(const Td *td, const MessageContent *content);
 
-bool get_message_content_poll_can_add_option(const Td *td, const MessageContent *content);
-
 bool get_message_content_poll_can_view_stats(const Td *td, const MessageContent *content);
 
 bool get_message_content_poll_has_unread_votes(const Td *td, const MessageContent *content);
@@ -239,8 +234,6 @@ bool get_message_content_to_do_list_others_can_complete(const MessageContent *co
 
 const Photo *get_message_content_photo(const MessageContent *content);
 
-const Venue *get_message_content_venue(const MessageContent *content);
-
 WebPageId get_message_content_web_page_id(const MessageContent *content);
 
 bool has_message_content_web_page(const MessageContent *content);
@@ -253,7 +246,7 @@ bool merge_message_content_file_id(Td *td, MessageContent *message_content, File
 
 bool are_message_contents_same(Td *td, const MessageContent *lhs_content, const MessageContent *rhs_content);
 
-void compare_message_contents(Td *td, const MessageContent *lhs_content, const MessageContent *rhs_content,
+void compare_message_contents(Td *td, const MessageContent *old_content, const MessageContent *new_content,
                               bool &is_content_changed, bool &need_update);
 
 void merge_and_compare_message_contents(Td *td, MessageContent *old_content, MessageContent *new_content,
@@ -377,6 +370,12 @@ bool update_message_content_extended_media(
     DialogId owner_dialog_id, Td *td);
 
 bool need_poll_message_content_extended_media(const MessageContent *content);
+
+void update_message_content_widget_data(MessageContent *content, string &&public_data, int64 public_data_hash,
+                                        string &&chat_data, bool update_chat_data, bool &is_content_changed,
+                                        bool &need_update);
+
+std::pair<string, int64> get_message_content_widget_public_data(const MessageContent *content);
 
 bool need_poll_conference_call_message_content(const MessageContent *content);
 

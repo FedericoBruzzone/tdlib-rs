@@ -274,7 +274,8 @@ void NotificationManager::init() {
   auto notification_announcement_ids_string = G()->td_db()->get_binlog_pmc()->get("notification_announcement_ids");
   if (!notification_announcement_ids_string.empty()) {
     VLOG(notifications) << "Load announcement identifiers = " << notification_announcement_ids_string;
-    auto stored_ids = transform(full_split(notification_announcement_ids_string, ','),
+    auto delimiter = notification_announcement_ids_string.find(',') != string::npos ? ',' : ' ';
+    auto stored_ids = transform(full_split(notification_announcement_ids_string, delimiter),
                                 [](Slice str) { return to_integer_safe<int32>(str).ok(); });
     CHECK(stored_ids.size() % 2 == 0);
     bool is_changed = false;
@@ -333,7 +334,7 @@ void NotificationManager::save_announcement_ids() {
   }
 
   auto notification_announcement_ids_string =
-      implode(transform(stored_ids, [](int32 stored_id) { return to_string(stored_id); }));
+      implode(transform(stored_ids, [](int32 stored_id) { return to_string(stored_id); }), ',');
   G()->td_db()->get_binlog_pmc()->set("notification_announcement_ids", notification_announcement_ids_string);
 }
 
@@ -751,10 +752,6 @@ void NotificationManager::add_notifications_to_group_begin(NotificationGroups::i
 
 size_t NotificationManager::get_max_notification_group_size() const {
   return max_notification_group_size_;
-}
-
-NotificationId NotificationManager::get_max_notification_id() const {
-  return current_notification_id_;
 }
 
 NotificationId NotificationManager::get_next_notification_id() {
@@ -1855,7 +1852,6 @@ void NotificationManager::remove_added_notifications_from_pending_updates(
       auto update_ptr = static_cast<td_api::updateNotification *>(update.get());
       if (is_removed(update_ptr->notification_)) {
         CHECK(update_ptr->notification_->id_ != 0);
-        // An edit doesn't make a notification new. Keep its later removal unless an addition was cancelled too.
         VLOG(notifications) << "Remove " << NotificationId(update_ptr->notification_->id_) << " in " << group_id;
         update = nullptr;
       }
@@ -2203,7 +2199,7 @@ void NotificationManager::remove_temporary_notifications(NotificationGroupId gro
 
   if (group.total_count < removed_notification_count) {
     LOG(ERROR) << "Total notification count became negative in " << group_id << " after removing "
-               << removed_notification_count << " temporary notificaitions";
+               << removed_notification_count << " temporary notifications";
     group.total_count = 0;
   } else {
     group.total_count -= removed_notification_count;
@@ -2516,7 +2512,7 @@ void NotificationManager::on_notification_group_count_max_changed(bool send_upda
       }
     }
 
-    flush_all_pending_updates(true, "on_notification_group_size_max_changed end");
+    flush_all_pending_updates(true, "on_notification_group_count_max_changed end");
 
     if (new_max_notification_group_count == 0) {
       last_loaded_notification_group_key_ = NotificationGroupKey();
@@ -2753,7 +2749,9 @@ void NotificationManager::process_push_notification(string payload, Promise<Unit
         user_promise.set_error(result.move_as_error());
       }
     } else {
-      create_actor<SleepActor>("FinishProcessPushNotificationActor", 0.01, std::move(user_promise)).release();
+      create_actor<SleepActor>("FinishProcessPushNotificationActor", 0.01,
+                               [user_promise = std::move(user_promise)]() mutable { user_promise.set_value(Unit()); })
+          .release();
     }
   });
 
@@ -2936,7 +2934,7 @@ void NotificationManager::add_push_notification_user(
   auto user = telegram_api::make_object<telegram_api::user>(
       flags, false, false, false, false, false, false, false, false, false, true /*min*/, false, false, false, false,
       false, false, false, false, 0, false, false, false, false, false, false, false, false, false, false, false, false,
-      sender_user_id.get(), sender_access_hash, user_name, string(), string(), string(), std::move(sender_photo),
+      false, sender_user_id.get(), sender_access_hash, user_name, string(), string(), string(), std::move(sender_photo),
       nullptr, 0, Auto(), string(), string(), nullptr, vector<telegram_api::object_ptr<telegram_api::username>>(),
       nullptr, nullptr, nullptr, 0, 0, 0, 0);
   td_->user_manager_->on_get_user(std::move(user), "add_push_notification_user");
@@ -3135,11 +3133,15 @@ Status NotificationManager::process_push_notification_payload(string payload, bo
 
   if (loc_key == "OAUTH_REQUEST") {
     TRY_RESULT(data_url, custom.get_required_string_field("data_url"));
+    if (!clean_input_string(data_url)) {
+      return Status::Error("Receive invalid data_url");
+    }
     if (data_url.empty() || loc_args.size() < 2) {
       return Status::Error(200, "Receive invalid OAuth push notification");
     }
     send_closure(G()->td(), &Td::send_update,
                  td_api::make_object<td_api::updateNewOauthRequest>(loc_args[0], loc_args[1], data_url));
+    promise.set_value(Unit());
     return Status::OK();
   }
 
@@ -3279,7 +3281,7 @@ Status NotificationManager::process_push_notification_payload(string payload, bo
   }
 
   if (loc_key == "STORY_DELETED") {
-    if (dialog_id.get_type() != DialogType::SecretChat) {
+    if (dialog_id.get_type() == DialogType::SecretChat) {
       return Status::Error("Receive STORY_DELETED in a secret chat");
     }
     TRY_RESULT(server_story_ids_str, custom.get_required_string_field("story_id"));
@@ -3357,7 +3359,9 @@ Status NotificationManager::process_push_notification_payload(string payload, bo
     sender_name = std::move(loc_args[0]);
     loc_args.erase(loc_args.begin());
   }
-  if (begins_with(loc_key, "MESSAGE") && !server_message_id.is_valid()) {
+  if ((begins_with(loc_key, "MESSAGE") || begins_with(loc_key, "PINNED_") || begins_with(loc_key, "CHAT_") ||
+       begins_with(loc_key, "CONTACT_JOINED")) &&
+      !server_message_id.is_valid()) {
     return Status::Error("Receive no message identifier");
   }
   if (begins_with(loc_key, "ENCRYPT") || random_id != 0) {
@@ -3386,12 +3390,12 @@ Status NotificationManager::process_push_notification_payload(string payload, bo
 
   if (begins_with(loc_key, "REACT_") || loc_key == "READ_REACTION") {
     // TODO REACT_* notifications
-    return Status::Error(406, "Reaction notifications are unsupported");
+    return Status::Error(200, "Immediate success");
   }
 
   if (begins_with(loc_key, "STORY_")) {
     // TODO STORY_NOTEXT, STORY_HIDDEN_AUTHOR, STORY_LIVE notifications
-    return Status::Error(406, "Story notifications are unsupported");
+    return Status::Error(200, "Immediate success");
   }
 
   auto original_loc_key = loc_key;
@@ -3984,10 +3988,9 @@ Result<int64> NotificationManager::get_push_receiver_id(string payload) {
       return Status::Error(400, "Encrypted payload is too small");
     }
     auto r_decoded = base64url_decode(encrypted_data.substr(0, 12));
-    if (r_decoded.is_error()) {
+    if (r_decoded.is_error() || r_decoded.ok().size() != 9) {
       return Status::Error(400, "Failed to base64url-decode payload");
     }
-    CHECK(r_decoded.ok().size() == 9);
     return as<int64>(r_decoded.ok().c_str());
   }
   if (data.has_field("user_id")) {

@@ -23,7 +23,7 @@ namespace td {
 class Td;
 
 class MessageTopic {
-  enum class Type : int32 { None, Thread, Forum, Monoforum, SavedMessages };
+  enum class Type : int32 { None, Thread, Forum, Monoforum, SavedMessages, Size };
   Type type_ = Type::None;
   DialogId dialog_id_;
   MessageId top_thread_message_id_;
@@ -62,7 +62,7 @@ class MessageTopic {
   static Result<MessageTopic> get_send_message_topic(Td *td, DialogId dialog_id, MessageTopic &&message_topic);
 
   static Result<MessageTopic> get_send_message_topic(Td *td, DialogId dialog_id,
-                                                     const td_api::object_ptr<td_api::MessageTopic> &topic);
+                                                     const td_api::object_ptr<td_api::MessageTopic> &topic_id);
 
   td_api::object_ptr<td_api::MessageTopic> get_message_topic_object(Td *td) const;
 
@@ -71,6 +71,8 @@ class MessageTopic {
   }
 
   bool is_valid() const;
+
+  bool is_accessible(Td *td) const;
 
   bool is_thread() const {
     return type_ == Type::Thread;

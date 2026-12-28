@@ -342,6 +342,11 @@ TEST(MessageEntities, tg_url) {
   check_tg_url("tg://a", {"tg://a"});
   check_tg_url("a", {});
   check_tg_url("stg://a", {"tg://a"});
+  check_tg_url("tonsite://a", {});
+  check_tg_url("atonsite://a", {});
+  check_tg_url("TonSite://abc/def?g=h#i", {});
+  check_tg_url("tonsite://abc.ton", {});
+  check_tg_url("site://a tonsit://a onsite://a", {});
   check_tg_url("asd  asdas das ton:asd tg:test ton://resolve tg://resolve TON://_-RESOLVE_- TG://-_RESOLVE-_",
                {"ton://resolve", "tg://resolve", "TON://_-RESOLVE_-", "TG://-_RESOLVE-_"});
   check_tg_url("tg:test/", {});
@@ -548,6 +553,15 @@ TEST(MessageEntities, url) {
   check_url("ftps://telegram.org", {});
   check_url("sftp://telegram.org", {});
   check_url("tonsite://telegram.ton", {"tonsite://telegram.ton"});
+  check_url("TonSite://telegram.ton/path?query#hash", {"TonSite://telegram.ton/path?query#hash"});
+  check_url("tonsite://getting-started.ton/path?query#hash.", {"tonsite://getting-started.ton/path?query#hash"});
+  check_url("tonsite://mysite.temp.ton", {"tonsite://mysite.temp.ton"});
+  check_url("tonsite://durov.t.me", {"tonsite://durov.t.me"});
+  check_url("tonsite://utoljjye6y4ixazesjofidlkrhyiakiwrmes3m5hthlc6ie2h72gllt.adnl/",
+            {"tonsite://utoljjye6y4ixazesjofidlkrhyiakiwrmes3m5hthlc6ie2h72gllt.adnl/"});
+  check_url("utoljjye6y4ixazesjofidlkrhyiakiwrmes3m5hthlc6ie2h72gllt.adnl", {});
+  check_url("tonsite://telegram", {});
+  check_url("tonsite://telegram/path", {});
   check_url("telegram.ton", {"telegram.ton"});
   check_url("telegram.onion", {"telegram.onion"});
   check_url("telegram.tonsite", {});
@@ -1264,6 +1278,28 @@ TEST(MessageEntities, fix_formatted_text) {
       {}, "", {});
 }
 
+TEST(MessageEntities, get_first_url) {
+  auto check_first_url = [](td::string str, td::Slice expected) {
+    auto entities = td::find_entities(str, false, false);
+    td::FormattedText text{std::move(str), std::move(entities)};
+    ASSERT_EQ(expected, td::get_first_url(text));
+  };
+  check_first_url("", "");
+  check_first_url("telegram.org", "");
+  check_first_url("ton://abc TON://def tg://abc FTP://telegram.org ftp://telegram.org tonsite://telegram.ton", "");
+  check_first_url("ton://abc ftp://telegram.org tonsite://telegram.ton https://telegram.org", "https://telegram.org");
+  check_first_url("tg://abc http://telegram.org", "http://telegram.org");
+  check_first_url("telegram.org telegram.org/abc", "telegram.org/abc");
+
+  td::vector<td::MessageEntity> entities;
+  entities.emplace_back(td::MessageEntity::Type::TextUrl, 0, 1, "ton://abc");
+  entities.emplace_back(td::MessageEntity::Type::TextUrl, 2, 1, "ftp://telegram.org");
+  entities.emplace_back(td::MessageEntity::Type::TextUrl, 4, 1, "tonsite://telegram.ton");
+  entities.emplace_back(td::MessageEntity::Type::TextUrl, 6, 1, "https://telegram.org/");
+  td::FormattedText text{"a b c d", std::move(entities)};
+  ASSERT_EQ("https://telegram.org/", td::get_first_url(text));
+}
+
 TEST(MessageEntities, is_visible_url) {
   td::string str = "a telegram.org telegran.org telegrao.org telegram.orc telegrap.org c";
   td::vector<td::MessageEntity> entities;
@@ -1449,6 +1485,201 @@ TEST(MessageEntities, parse_html) {
                    {{td::MessageEntity::Type::ExpandableBlockQuote, 0, 4}, {td::MessageEntity::Type::Pre, 2, 2}});
   check_parse_html("<blockquote   expandable=false>a&lt;<pre  >b;</></>", "a<b;",
                    {{td::MessageEntity::Type::ExpandableBlockQuote, 0, 4}, {td::MessageEntity::Type::Pre, 2, 2}});
+}
+
+static void check_parse_markdown_v1(td::string text, const td::string &result,
+                                    const td::vector<td::MessageEntity> &entities) {
+  auto r_entities = td::parse_markdown(text);
+  if (r_entities.is_error()) {
+    LOG(ERROR) << r_entities.error();
+  }
+  ASSERT_TRUE(r_entities.is_ok());
+  ASSERT_EQ(entities, r_entities.ok());
+  ASSERT_STREQ(result, text);
+}
+
+static void check_parse_markdown_v1(td::string text, td::Slice error_message) {
+  auto r_entities = td::parse_markdown(text);
+  ASSERT_TRUE(r_entities.is_error());
+  ASSERT_EQ(400, r_entities.error().code());
+  ASSERT_STREQ(error_message, r_entities.error().message());
+}
+
+TEST(MessageEntities, parse_markdown_v1) {
+  td::Slice begin_characters("_*[`");
+  for (char c = 1; c < 126; c++) {
+    td::string text(1, c);
+    td::string escaped_text = "\\" + text;
+    if (begin_characters.find(c) == td::Slice::npos) {
+      check_parse_markdown_v1(text, text, {});
+      check_parse_markdown_v1(escaped_text, escaped_text, {});
+    } else {
+      check_parse_markdown_v1(text, "Can't find end of the entity starting at byte offset 0");
+      check_parse_markdown_v1(escaped_text, text, {});
+    }
+  }
+
+  check_parse_markdown_v1("[telegram.org]", "telegram.org",
+                          {{td::MessageEntity::Type::TextUrl, 0, 12, "http://telegram.org/"}});
+  check_parse_markdown_v1("a [telegram.org]a", "a telegram.orga",
+                          {{td::MessageEntity::Type::TextUrl, 2, 12, "http://telegram.org/"}});
+  check_parse_markdown_v1(
+      "*a* [telegram.org]", "a telegram.org",
+      {{td::MessageEntity::Type::Bold, 0, 1}, {td::MessageEntity::Type::TextUrl, 2, 12, "http://telegram.org/"}});
+  check_parse_markdown_v1("[telegram.org](telegram.dog)", "telegram.org",
+                          {{td::MessageEntity::Type::TextUrl, 0, 12, "http://telegram.dog/"}});
+  check_parse_markdown_v1("🏟 🏟_abacaba", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟_abac * asd ", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟_abac * asd _", "🏟 🏟abac * asd ", {{td::MessageEntity::Type::Italic, 5, 11}});
+  check_parse_markdown_v1("🏟 🏟`", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟```", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟```a", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟```a ", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟__🏟 🏟_", "Can't find end of the entity starting at byte offset 20");
+  check_parse_markdown_v1("🏟 🏟_🏟 🏟__", "Can't find end of the entity starting at byte offset 20");
+  check_parse_markdown_v1("🏟 🏟```🏟 🏟`", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟```🏟 🏟_", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("🏟 🏟```🏟 🏟\\`", "Can't find end of the entity starting at byte offset 9");
+  check_parse_markdown_v1("[telegram.org](asd\\)", "telegram.org", {});
+  check_parse_markdown_v1("[telegram.org](", "Can't find end of a URL at byte offset 15");
+  check_parse_markdown_v1("[telegram.org](asd", "Can't find end of a URL at byte offset 15");
+  check_parse_markdown_v1("🏟 🏟__🏟 _🏟___", "🏟 🏟🏟 🏟", {{td::MessageEntity::Type::Italic, 8, 2}});
+  check_parse_markdown_v1("🏟 🏟__", "🏟 🏟", {});
+  check_parse_markdown_v1("🏟 🏟||test\\|", "🏟 🏟||test\\|", {});
+  check_parse_markdown_v1("🏟 🏟!", "🏟 🏟!", {});
+  check_parse_markdown_v1("🏟 🏟>", "🏟 🏟>", {});
+  check_parse_markdown_v1("🏟 🏟![", "Can't find end of the entity starting at byte offset 10");
+  check_parse_markdown_v1("🏟 🏟![👍", "Can't find end of the entity starting at byte offset 10");
+  check_parse_markdown_v1("🏟 🏟![👍]", "🏟 🏟!👍", {});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://emoji?id=1234", "Can't find end of a URL at byte offset 17");
+  check_parse_markdown_v1("🏟 🏟![👍](t://emoji?id=1234)", "🏟 🏟!👍", {});
+  check_parse_markdown_v1("🏟 🏟![👍](tg:emojis?id=1234)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://emojis?id=1234"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://emoji#test)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://emoji/#test"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://emoji?test=1#&id=25)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://emoji?test=1#&id=25"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://emoji?test=1231&id=025)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://emoji?test=1231&id=025"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://time?id=1234", "Can't find end of a URL at byte offset 17");
+  check_parse_markdown_v1("🏟 🏟![👍](t://time?id=1234)", "🏟 🏟!👍", {});
+  check_parse_markdown_v1("🏟 🏟![👍](tg:times?id=1234)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://times?id=1234"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://time#test)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time/#test"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://time?test=1#&date=25)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1#&date=25"}});
+  check_parse_markdown_v1("🏟 🏟![👍](tg://time?test=1231&date=025)", "🏟 🏟!👍",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&date=025"}});
+  check_parse_markdown_v1(">*b\n>ld \n>bo\nld*\nasd\ndef", ">b\n>ld \n>bo\nld\nasd\ndef",
+                          {{td::MessageEntity::Type::Bold, 1, 13}});
+  check_parse_markdown_v1(">\n*a*>2", ">\na>2", {{td::MessageEntity::Type::Bold, 2, 1}});
+  check_parse_markdown_v1(">asd\n>q||e||w||\n||asdad", ">asd\n>q||e||w||\n||asdad", {});
+  check_parse_markdown_v1(">asd\n>q||ew\n||asdad", ">asd\n>q||ew\n||asdad", {});
+  check_parse_markdown_v1(">asd\n>q||e||w__\n||asdad", ">asd\n>q||e||w\n||asdad", {});
+  check_parse_markdown_v1(">asd\n>q||e||w||a\n||asdad", ">asd\n>q||e||w||a\n||asdad", {});
+  check_parse_markdown_v1("", "", {});
+  check_parse_markdown_v1("\\\\", "\\\\", {});
+  check_parse_markdown_v1("\\\\\\", "\\\\\\", {});
+  check_parse_markdown_v1("\\\\\\\\\\_\\*\\`", "\\\\\\\\_*`", {});
+  check_parse_markdown_v1("➡️ ➡️", "➡️ ➡️", {});
+  check_parse_markdown_v1("🏟 🏟``", "🏟 🏟", {});
+  check_parse_markdown_v1("🏟 🏟_abac \\* asd _", "🏟 🏟abac \\* asd ", {{td::MessageEntity::Type::Italic, 5, 12}});
+  check_parse_markdown_v1("🏟 .🏟_🏟. 🏟_", "🏟 .🏟🏟. 🏟", {{td::MessageEntity::Type::Italic, 6, 6}});
+  check_parse_markdown_v1("\\\\\\a\\b\\c\\d\\e\\f\\1\\2\\3\\4\\➡️\\", "\\\\\\a\\b\\c\\d\\e\\f\\1\\2\\3\\4\\➡️\\", {});
+  check_parse_markdown_v1("➡️ ➡️_➡️ ➡️_", "➡️ ➡️➡️ ➡️", {{td::MessageEntity::Type::Italic, 5, 5}});
+  check_parse_markdown_v1("➡️ ➡️_➡️ ➡️_*➡️ ➡️*", "➡️ ➡️➡️ ➡️➡️ ➡️",
+                          {{td::MessageEntity::Type::Italic, 5, 5}, {td::MessageEntity::Type::Bold, 10, 5}});
+  check_parse_markdown_v1("🏟 🏟_🏟 .🏟_", "🏟 🏟🏟 .🏟", {{td::MessageEntity::Type::Italic, 5, 6}});
+  check_parse_markdown_v1("🏟 🏟_🏟 *🏟*_", "🏟 🏟🏟 *🏟*", {{td::MessageEntity::Type::Italic, 5, 7}});
+  check_parse_markdown_v1("🏟 🏟_🏟 __🏟___", "🏟 🏟🏟 🏟",
+                          {{td::MessageEntity::Type::Italic, 5, 3}, {td::MessageEntity::Type::Italic, 8, 2}});
+  check_parse_markdown_v1("🏟 🏟__🏟 _🏟_ __", "🏟 🏟🏟 🏟 ", {{td::MessageEntity::Type::Italic, 8, 2}});
+  check_parse_markdown_v1("🏟 🏟__🏟 _🏟_\\___", "🏟 🏟🏟 🏟_", {{td::MessageEntity::Type::Italic, 8, 2}});
+  check_parse_markdown_v1("🏟 🏟`🏟 🏟```", "🏟 🏟🏟 🏟", {{td::MessageEntity::Type::Code, 5, 5}});
+  check_parse_markdown_v1("🏟 🏟```🏟 🏟```", "🏟 🏟 🏟", {{td::MessageEntity::Type::PreCode, 5, 3, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\n🏟```", "🏟 🏟🏟", {{td::MessageEntity::Type::PreCode, 5, 2, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\r🏟```", "🏟 🏟🏟", {{td::MessageEntity::Type::PreCode, 5, 2, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\n\r🏟```", "🏟 🏟🏟", {{td::MessageEntity::Type::PreCode, 5, 2, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\r\n🏟```", "🏟 🏟🏟", {{td::MessageEntity::Type::PreCode, 5, 2, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\n\n🏟```", "🏟 🏟\n🏟", {{td::MessageEntity::Type::PreCode, 5, 3, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟\r\r🏟```", "🏟 🏟\r🏟", {{td::MessageEntity::Type::PreCode, 5, 3, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟```🏟 \\\\\\`🏟```", "🏟 🏟 \\\\\\`🏟",
+                          {{td::MessageEntity::Type::PreCode, 5, 7, "🏟"}});
+  check_parse_markdown_v1("🏟 🏟**", "🏟 🏟", {});
+  check_parse_markdown_v1("||test||", "||test||", {});
+  check_parse_markdown_v1("🏟 🏟``", "🏟 🏟", {});
+  check_parse_markdown_v1("🏟 🏟``````", "🏟 🏟", {});
+  check_parse_markdown_v1("🏟 🏟____", "🏟 🏟", {});
+  check_parse_markdown_v1("`_* *_`__*` `*__", "_* *_` `",
+                          {{td::MessageEntity::Type::Code, 0, 5}, {td::MessageEntity::Type::Bold, 5, 3}});
+  check_parse_markdown_v1("_* * ` `_", "* * ` `", {{td::MessageEntity::Type::Italic, 0, 7}});
+  check_parse_markdown_v1("[](telegram.org)", "", {});
+  check_parse_markdown_v1("[ ](telegram.org)", " ", {{td::MessageEntity::Type::TextUrl, 0, 1, "http://telegram.org/"}});
+  check_parse_markdown_v1("[ ](as)", " ", {});
+  check_parse_markdown_v1("[telegram.org]a", "telegram.orga",
+                          {{td::MessageEntity::Type::TextUrl, 0, 12, "http://telegram.org/"}});
+  check_parse_markdown_v1("[telegram.org](https://telegram.dog?)", "telegram.org",
+                          {{td::MessageEntity::Type::TextUrl, 0, 12, "https://telegram.dog/?"}});
+  check_parse_markdown_v1("[telegram.org](https://telegram.dog?\\\\\\()", "telegram.org",
+                          {{td::MessageEntity::Type::TextUrl, 0, 12, "https://telegram.dog/?\\\\\\("}});
+  check_parse_markdown_v1("[telegram.org]()", "telegram.org", {});
+  check_parse_markdown_v1("[telegram.org](asdasd)", "telegram.org", {});
+  check_parse_markdown_v1("[telegram.org](tg:user?id=123456)", "telegram.org",
+                          {{0, 12, td::UserId(static_cast<td::int64>(123456))}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://EMoJI/?test=1231&id=25#id=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://emoji?test=1231&id=25#id=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&unix=25#unix=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&format=R&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&format=R&unix=25#unix=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&format=dt&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&format=dt&unix=25#unix=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&format=DT&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&format=DT&unix=25#unix=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&format=w&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&format=w&unix=25#unix=32"}});
+  check_parse_markdown_v1("🏟 🏟![👍](TG://TiME/?test=1231&format=Wt&unix=25#unix=32)a", "🏟 🏟!👍a",
+                          {{td::MessageEntity::Type::TextUrl, 6, 2, "tg://time?test=1231&format=Wt&unix=25#unix=32"}});
+  check_parse_markdown_v1("> \n> \n>", "> \n> \n>", {});
+  check_parse_markdown_v1("> \\>\n \\> \n>", "> \\>\n \\> \n>", {});
+  check_parse_markdown_v1("abc\n> \n> \n>\ndef", "abc\n> \n> \n>\ndef", {});
+  check_parse_markdown_v1(">", ">", {});
+  check_parse_markdown_v1(">a", ">a", {});
+  check_parse_markdown_v1("\r>a", "\r>a", {});
+  check_parse_markdown_v1("\r\r>\r\ra\r\n\r", "\r\r>\r\ra\r\n\r", {});
+  check_parse_markdown_v1(
+      ">*bold _italic bold ~italic bold strikethrough ||italic bold strikethrough spoiler||~ __underline italic "
+      "bold___ bold*",
+      ">bold _italic bold ~italic bold strikethrough ||italic bold strikethrough spoiler||~ __underline italic bold___ "
+      "bold",
+      {{td::MessageEntity::Type::Bold, 1, 115}});
+  check_parse_markdown_v1(">*b\n>ld \n>bo\n>ld*\nasd\ndef", ">b\n>ld \n>bo\n>ld\nasd\ndef",
+                          {{td::MessageEntity::Type::Bold, 1, 14}});
+  check_parse_markdown_v1("*a\n>b\n>ld \n>bo\n>ld\nasd*\ndef", "a\n>b\n>ld \n>bo\n>ld\nasd\ndef",
+                          {{td::MessageEntity::Type::Bold, 0, 21}});
+  check_parse_markdown_v1(">`b\n>ld \n>bo\nld`\n>asd\ndef", ">b\n>ld \n>bo\nld\n>asd\ndef",
+                          {{td::MessageEntity::Type::Code, 1, 13}});
+  check_parse_markdown_v1("`>b\n>ld \n>bo\nld`\n>asd\ndef", ">b\n>ld \n>bo\nld\n>asd\ndef",
+                          {{td::MessageEntity::Type::Code, 0, 14}});
+  check_parse_markdown_v1(">1", ">1", {});
+  check_parse_markdown_v1(">\n1", ">\n1", {});
+  check_parse_markdown_v1(">\n\r>2", ">\n\r>2", {});
+  check_parse_markdown_v1(">\n**>2", ">\n>2", {});
+  check_parse_markdown_v1(">**\n>2", ">\n>2", {});
+  check_parse_markdown_v1(">*abcd*", ">abcd", {{td::MessageEntity::Type::Bold, 1, 4}});
+  check_parse_markdown_v1(">*abcd*\n", ">abcd\n", {{td::MessageEntity::Type::Bold, 1, 4}});
+  check_parse_markdown_v1("*>abcd\n*", ">abcd\n", {{td::MessageEntity::Type::Bold, 0, 6}});
+  check_parse_markdown_v1("abc\n>def\n>def\n\r>ghi2\njkl", "abc\n>def\n>def\n\r>ghi2\njkl", {});
+  check_parse_markdown_v1(">asd\n>q||e||w||\nasdad", ">asd\n>q||e||w||\nasdad", {});
+  check_parse_markdown_v1(">asd\n>q||ew||\nasdad", ">asd\n>q||ew||\nasdad", {});
+  check_parse_markdown_v1(">asd\r\n>q||e||w||\r\nasdad", ">asd\r\n>q||e||w||\r\nasdad", {});
+  check_parse_markdown_v1(">asd\r\n>q||ew||\r\nasdad", ">asd\r\n>q||ew||\r\nasdad", {});
+  check_parse_markdown_v1(">asd\r\n>q||e||w||\r\n", ">asd\r\n>q||e||w||\r\n", {});
+  check_parse_markdown_v1(">asd\r\n>q||ew||\r\n", ">asd\r\n>q||ew||\r\n", {});
+  check_parse_markdown_v1(">asd\r\n>q||e||w||", ">asd\r\n>q||e||w||", {});
+  check_parse_markdown_v1(">asd\r\n>q||ew||", ">asd\r\n>q||ew||", {});
+  check_parse_markdown_v1(">||", ">||", {});
 }
 
 static void check_parse_markdown(td::string text, const td::string &result,
@@ -1671,6 +1902,11 @@ TEST(MessageEntities, parse_markdown) {
   check_parse_markdown(">asd\r\n>q||ew||", "asd\r\nqew",
                        {{td::MessageEntity::Type::BlockQuote, 0, 8}, {td::MessageEntity::Type::Spoiler, 6, 2}});
   check_parse_markdown(">||", "", {});
+  check_parse_markdown("a [telegram\\.org]a", "a telegram.orga",
+                       {{td::MessageEntity::Type::TextUrl, 2, 12, "http://telegram.org/"}});
+  check_parse_markdown("*a* [telegram\\.org]", "a telegram.org",
+                       {{td::MessageEntity::Type::Bold, 0, 1},
+                        {td::MessageEntity::Type::TextUrl, 2, 12, "http://telegram.org/"}});
 }
 
 static void check_parse_markdown_v3(td::string text, td::vector<td::MessageEntity> entities,

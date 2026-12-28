@@ -161,6 +161,7 @@ static void parse(unique_ptr<StoryContent> &content, ParserT &parser) {
       PARSE_FLAG(has_alt_file_id);
       END_PARSE_FLAGS();
       story_content->file_id_ = td->videos_manager_->parse_video(parser);
+      is_bad |= !story_content->file_id_.is_valid();
       if (has_alt_file_id) {
         story_content->alt_file_id_ = td->videos_manager_->parse_video(parser);
         if (!story_content->alt_file_id_.is_valid()) {
@@ -383,53 +384,6 @@ telegram_api::object_ptr<telegram_api::InputMedia> get_story_content_document_in
     default:
       UNREACHABLE();
       return nullptr;
-  }
-}
-
-void compare_story_contents(const StoryContent *old_content, const StoryContent *new_content, bool &is_content_changed,
-                            bool &need_update) {
-  StoryContentType content_type = new_content->get_type();
-  if (old_content->get_type() != content_type) {
-    need_update = true;
-    return;
-  }
-
-  switch (content_type) {
-    case StoryContentType::Photo: {
-      const auto *old_ = static_cast<const StoryContentPhoto *>(old_content);
-      const auto *new_ = static_cast<const StoryContentPhoto *>(new_content);
-      if (old_->photo_ != new_->photo_) {
-        need_update = true;
-      }
-      break;
-    }
-    case StoryContentType::Video: {
-      const auto *old_ = static_cast<const StoryContentVideo *>(old_content);
-      const auto *new_ = static_cast<const StoryContentVideo *>(new_content);
-      if (old_->file_id_ != new_->file_id_ || old_->alt_file_id_ != new_->alt_file_id_) {
-        need_update = true;
-      }
-      break;
-    }
-    case StoryContentType::Unsupported: {
-      const auto *old_ = static_cast<const StoryContentUnsupported *>(old_content);
-      const auto *new_ = static_cast<const StoryContentUnsupported *>(new_content);
-      if (old_->version_ != new_->version_) {
-        is_content_changed = true;
-      }
-      break;
-    }
-    case StoryContentType::LiveStream: {
-      const auto *old_ = static_cast<const StoryContentLiveStream *>(old_content);
-      const auto *new_ = static_cast<const StoryContentLiveStream *>(new_content);
-      if (old_->input_group_call_id_ != new_->input_group_call_id_ || old_->is_rtmp_stream_ != new_->is_rtmp_stream_) {
-        need_update = true;
-      }
-      break;
-    }
-    default:
-      UNREACHABLE();
-      break;
   }
 }
 

@@ -86,14 +86,15 @@ class AddWelcomeMessageQuery final : public Td::ResultHandler {
             InputMedia &&input_media) {
     dialog_id_ = dialog_id;
     upload_id_ = upload_id;
+    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
+
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
     if (input_peer == nullptr) {
       return on_error(Status::Error(400, "Chat not found"));
     }
-    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
 
     auto *text = get_message_content_text(content);
-    auto entities = get_input_message_entities(td_->user_manager_.get(), text, "SendMediaQuery");
+    auto entities = get_input_message_entities(td_->user_manager_.get(), text, "AddWelcomeMessageQuery");
     send_query(G()->net_query_creator().create(
         telegram_api::ephemeral_sendMessage(0, invert_media, true, false, false, std::move(input_peer),
                                             telegram_api::make_object<telegram_api::inputUserEmpty>(), 0,
@@ -126,15 +127,19 @@ class AddWelcomeMessageQuery final : public Td::ResultHandler {
 };
 
 class EditWelcomeMessageQuery final : public Td::ResultHandler {
+  DialogId dialog_id_;
   MessageContentUploadId upload_id_;
 
  public:
   void send(DialogId dialog_id, EphemeralMessageId ephemeral_message_id, const MessageContent *content,
             MessageContentUploadId upload_id, bool invert_media, InputMedia &&input_media) {
+    dialog_id_ = dialog_id;
     upload_id_ = upload_id;
+    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
+
     auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
     if (input_peer == nullptr) {
-      return on_error(Status::Error(400, "Can't access the chat"));
+      return on_error(Status::Error(400, "Chat not found"));
     }
     int32 flags = telegram_api::ephemeral_editMessage::MESSAGE_MASK;
     vector<telegram_api::object_ptr<telegram_api::MessageEntity>> entities;
@@ -142,7 +147,6 @@ class EditWelcomeMessageQuery final : public Td::ResultHandler {
     if (text != nullptr) {
       entities = get_input_message_entities(td_->user_manager_.get(), text, "EditWelcomeMessageQuery");
     }
-    td_->message_query_manager_->on_start_sending_message_content(upload_id_, input_media);
     send_query(G()->net_query_creator().create(telegram_api::ephemeral_editMessage(
         flags, invert_media, true, std::move(input_peer), telegram_api::make_object<telegram_api::inputUserEmpty>(),
         ephemeral_message_id.get(), text == nullptr ? string() : text->text, std::move(input_media.media_),
@@ -167,6 +171,7 @@ class EditWelcomeMessageQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     LOG(INFO) << "Receive error for EditWelcomeMessageQuery: " << status;
+    td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "EditWelcomeMessageQuery");
     td_->message_query_manager_->process_send_message_content_error(upload_id_, std::move(status));
   }
 };
@@ -201,6 +206,7 @@ class DeleteWelcomeMessageQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "DeleteWelcomeMessageQuery");
+    td_->welcome_message_manager_->reload_welcome_messages(dialog_id_, Promise<Unit>());
     promise_.set_error(std::move(status));
   }
 };
@@ -235,6 +241,7 @@ class DeleteAllWelcomeMessagesQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "DeleteAllWelcomeMessagesQuery");
+    td_->welcome_message_manager_->reload_welcome_messages(dialog_id_, Promise<Unit>());
     promise_.set_error(std::move(status));
   }
 };
@@ -391,7 +398,7 @@ void WelcomeMessageManager::save_welcome_messages(DialogId dialog_id) {
     G()->td_db()->get_sqlite_pmc()->erase(get_welcome_messages_database_key(dialog_id), Auto());
   } else {
     G()->td_db()->get_sqlite_pmc()->set(get_welcome_messages_database_key(dialog_id),
-                                        log_event_store(*messages).as_slice().str(), Auto());
+                                        log_event_store(*messages, true).as_slice().str(), Auto());
   }
 }
 
@@ -457,8 +464,11 @@ WelcomeMessageManager::WelcomeMessageInfo WelcomeMessageManager::parse_welcome_m
 void WelcomeMessageManager::on_new_welcome_message(telegram_api::object_ptr<telegram_api::ephemeralMessage> &&message) {
   auto message_info = parse_welcome_message(td_, std::move(message), "on_new_welcome_message");
   auto dialog_id = message_info.dialog_id_;
-  if (!dialog_id.is_valid() || can_access_welcome_messages(dialog_id).is_error() ||
-      loaded_welcome_messages_.count(dialog_id) == 0) {
+  if (!dialog_id.is_valid() || can_access_welcome_messages(dialog_id).is_error()) {
+    return;
+  }
+  if (loaded_welcome_messages_.count(dialog_id) == 0) {
+    td_->messages_manager_->on_update_dialog_has_welcome_messages(dialog_id, true);
     return;
   }
 
@@ -653,6 +663,10 @@ void WelcomeMessageManager::on_load_welcome_messages_from_database(DialogId dial
     }
     if (dependencies.resolve_force(td_, "on_load_welcome_messages_from_database")) {
       loaded_welcome_messages_.insert(dialog_id);
+      for (auto &message : messages.messages_) {
+        register_welcome_message(dialog_id, message.get(), "on_load_welcome_messages_from_database");
+      }
+      change_welcome_message_files(dialog_id, {}, get_dialog_welcome_message_file_ids(messages.messages_));
       welcome_messages_[dialog_id] = std::move(messages);
       send_update_chat_welcome_messages(dialog_id);
       return set_promises(promises);
@@ -698,6 +712,7 @@ void WelcomeMessageManager::on_get_welcome_messages(
   auto ephemeral_messages =
       telegram_api::move_object_as<telegram_api::ephemeral_welcomeMessages>(ephemeral_messages_ptr);
   vector<unique_ptr<WelcomeMessage>> welcome_messages;
+  FlatHashSet<EphemeralMessageId, EphemeralMessageIdHash> added_ephemeral_message_ids;
   bool need_update = false;
   bool is_content_changed = false;
   for (auto &message : ephemeral_messages->messages_) {
@@ -705,6 +720,10 @@ void WelcomeMessageManager::on_get_welcome_messages(
     if (dialog_id != message_info.dialog_id_) {
       LOG(ERROR) << "Receive welcome message in " << message_info.dialog_id_ << " instead of " << dialog_id;
       return fail_promises(promises, Status::Error(500, "Receive invalid response"));
+    }
+    if (!added_ephemeral_message_ids.insert(message_info.message_->ephemeral_message_id_).second) {
+      LOG(ERROR) << "Receive again " << message_info.message_->ephemeral_message_id_ << " in " << dialog_id;
+      continue;
     }
     auto *old_message = get_welcome_message_editable(dialog_id, message_info.message_->ephemeral_message_id_);
     if (old_message != nullptr) {
@@ -760,11 +779,24 @@ void WelcomeMessageManager::cancel_upload_welcome_message_content(MessageContent
   if (it == upload_welcome_message_queries_.end()) {
     return;
   }
+  auto dialog_id = it->second.dialog_id_;
+  bool is_new_message = !it->second.ephemeral_message_id_.is_valid();
   auto promise = std::move(it->second.promise_);
   upload_welcome_message_queries_.erase(upload_id);
 
   td_->message_query_manager_->cancel_upload_message_content(upload_id);
   if (status.is_error()) {
+    if (is_new_message) {
+      // has_welcome_messages was set in add_welcome_message before the message was added
+      if (loaded_welcome_messages_.count(dialog_id) != 0) {
+        auto welcome_messages_it = welcome_messages_.find(dialog_id);
+        bool has_welcome_messages =
+            welcome_messages_it != welcome_messages_.end() && !welcome_messages_it->second.messages_.empty();
+        td_->messages_manager_->on_update_dialog_has_welcome_messages(dialog_id, has_welcome_messages);
+      } else {
+        reload_welcome_messages(dialog_id, Promise<Unit>());
+      }
+    }
     promise.set_error(std::move(status));
   } else {
     promise.set_value(Unit());
@@ -810,7 +842,9 @@ void WelcomeMessageManager::add_welcome_message(DialogId dialog_id, EphemeralMes
   query.invert_media_ = content.invert_media;
   query.promise_ = std::move(promise);
   td_->message_query_manager_->start_upload_message_content(upload_id);
-  td_->messages_manager_->on_update_dialog_has_welcome_messages(dialog_id, true);
+  if (!ephemeral_message_id.is_valid()) {
+    td_->messages_manager_->on_update_dialog_has_welcome_messages(dialog_id, true);
+  }
 }
 
 void WelcomeMessageManager::edit_welcome_message(
@@ -824,20 +858,26 @@ void WelcomeMessageManager::edit_welcome_message(
 
 void WelcomeMessageManager::delete_welcome_message(DialogId dialog_id, EphemeralMessageId ephemeral_message_id,
                                                    Promise<Unit> &&promise) {
-  const auto *m = get_welcome_message(dialog_id, ephemeral_message_id);
-  if (m == nullptr) {
+  TRY_STATUS_PROMISE(promise, can_access_welcome_messages(dialog_id));
+  if (!ephemeral_message_id.is_valid()) {
+    return promise.set_error(400, "Invalid welcome message identifier specified");
+  }
+  if (get_welcome_message(dialog_id, ephemeral_message_id) != nullptr) {
+    do_delete_welcome_messages(dialog_id, {ephemeral_message_id});
+  } else if (loaded_welcome_messages_.count(dialog_id) != 0) {
     return promise.set_error(400, "Message not found");
   }
-  do_delete_welcome_messages(dialog_id, {ephemeral_message_id});
   td_->create_handler<DeleteWelcomeMessageQuery>(std::move(promise))->send(dialog_id, ephemeral_message_id);
 }
 
 void WelcomeMessageManager::delete_all_welcome_messages(DialogId dialog_id, Promise<Unit> &&promise) {
+  TRY_STATUS_PROMISE(promise, can_access_welcome_messages(dialog_id));
   if (delete_all_welcome_messages(dialog_id)) {
     send_update_chat_welcome_messages(dialog_id);
     save_welcome_messages(dialog_id);
-    td_->create_handler<DeleteAllWelcomeMessagesQuery>(std::move(promise))->send(dialog_id);
   }
+  // the messages may exist on the server even if they aren't loaded
+  td_->create_handler<DeleteAllWelcomeMessagesQuery>(std::move(promise))->send(dialog_id);
 }
 
 void WelcomeMessageManager::drop_welcome_messages(DialogId dialog_id, bool is_empty) {
