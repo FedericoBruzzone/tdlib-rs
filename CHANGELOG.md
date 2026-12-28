@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ## [Unreleased] - yyyy-mm-dd
 
+### Changed
+
+- Updated the vendored `td/` sources to TDLib 1.8.73 at
+  `61f2c63ee8aa0020f00d1d937b3eefb47a466767`, preserving the existing `td-fs` patches.
+  TDLib's new `FileFd::open_locked` also works for files of an application file system.
+- Synced `tdlib-rs/tl/api.tl` and the native version requirement with TDLib 1.8.73.
+  The generated Rust API follows the new schema: `getUpgradedGiftWithdrawalUrl`,
+  `withdrawUpgradedGift` and `inputStoryAreaTypeFoundVenue` are gone, and some existing
+  types and functions changed their fields or arguments.
+
 ### Fixed
 
 - Branch and PR CI build and test artifacts from the current commit without
